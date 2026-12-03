@@ -653,3 +653,30 @@ pub fn estimate_types(
         _ => Type::String | Type::Real | Type::Bool,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_of_a_broken_constraint() {
+        let source = Rope::from_str("constraints\n\tA => (B C\n");
+        let tree = crate::core::parse::parse(&source, None);
+        let mut stack = vec![tree.root_node()];
+        let error = loop {
+            let node = stack.pop().expect("expected an error node");
+            if node.is_error() {
+                break node;
+            }
+            stack.extend((0..node.child_count()).filter_map(|i| node.child(i)));
+        };
+        estimate_types(
+            error,
+            Type::Bool.into(),
+            &source,
+            &mut HashMap::new(),
+            FileID::new("file:///test.uvl"),
+            &RootGraph::default(),
+        );
+    }
+}
