@@ -348,6 +348,33 @@ async fn create_model(
     }
 }
 
+fn dead_versions(
+    module: &Module,
+    fixed: &HashMap<ModuleSymbol, SMTValueState>,
+) -> Vec<(FileID, usize)> {
+    let mut alive_features = HashSet::new();
+    let mut versions: HashMap<(FileID, usize), (Symbol, bool)> = HashMap::new();
+    for (m, file) in module.instances() {
+        let alive = |sym| !matches!(fixed.get(&m.sym(sym)), Some(SMTValueState::Off));
+        for feature in file.all_features() {
+            if alive(feature) {
+                alive_features.insert((file.id, feature));
+            }
+            for i in module.versions_of(m.sym(feature)) {
+                versions.entry((file.id, i)).or_insert((feature, false)).1 |=
+                    alive(Symbol::Version(i));
+            }
+        }
+    }
+    versions
+        .into_iter()
+        .filter(|((file, _), (feature, alive))| {
+            !alive && alive_features.contains(&(*file, *feature))
+        })
+        .map(|(version, _)| version)
+        .collect()
+}
+
 /// This function checks the SAT Level of a FileID
 async fn check_base_sat(
     root: &RootGraph,
@@ -424,6 +451,9 @@ async fn check_base_sat(
                         }
                         _ => false,
                     })
+                }
+                for (file, version) in dead_versions(&module, &fixed) {
+                    e.sym_info(Symbol::Version(version), file, 10, "dead version");
                 }
             }
             Ok((SMTModel::UNSAT { reasons }, module)) => {
