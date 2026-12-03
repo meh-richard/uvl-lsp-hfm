@@ -87,6 +87,7 @@ pub enum UIEntryValue {
         smt_value: Option<ConfigValue>,
         ty: Type,
         unsat: bool,
+        versions: Vec<Ustr>,
     },
     Attribute {
         name: Ustr,
@@ -101,6 +102,7 @@ pub enum UIEntryValue {
         smt_value: Option<ConfigValue>,
         ty: Type,
         unsat: bool,
+        versions: Vec<Ustr>,
     },
 }
 
@@ -258,6 +260,7 @@ fn create_file_tree(
                         ty: Type::Real,
                         smt_value: None,
                         unsat: false,
+                        versions: Vec::new(),
                     },
                 },
             );
@@ -304,6 +307,11 @@ fn create_file_tree(
                             config,
                             smt_value: None,
                             ty: file.type_of(sym).unwrap(),
+                            versions: module
+                                .versions_of(ms)
+                                .into_iter()
+                                .map(|i| file.versions()[i].name.name)
+                                .collect(),
                         },
                         Symbol::Attribute(..) => match file.value(sym).unwrap() {
                             Value::Bool(num) => UIEntryValue::Attribute {

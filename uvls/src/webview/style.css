@@ -63,6 +63,25 @@
 
 }
 
+.version-select {
+  appearance: none;
+  -webkit-appearance: none;
+  min-width: 8em;
+  color: #aaa;
+  background: #222 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%23aaa' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 0.5em center / 0.8em;
+  border: 1px solid #222;
+  padding: 0.2em 1.8em 0.2em 0.5em;
+  margin-right: 0.5em;
+}
+
+.version-select:hover {
+  border-color: white;
+}
+
+.version-select.chosen {
+  background-color: #444;
+}
+
 ul {
   padding: 0.3em;
   list-style-type: none;
