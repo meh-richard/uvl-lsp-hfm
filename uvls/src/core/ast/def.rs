@@ -229,6 +229,8 @@ pub struct Version {
     pub feature: Symbol,
     pub name: SymbolSpan,
     pub preds: Vec<usize>,
+    /// the predecessors written after from, each with its span
+    pub from: Vec<(usize, Span)>,
 }
 
 #[derive(Clone, Debug)]

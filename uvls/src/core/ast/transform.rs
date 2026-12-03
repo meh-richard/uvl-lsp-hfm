@@ -880,18 +880,12 @@ fn opt_equation(node: Node) -> Option<EquationOP> {
 
 /// A version is written as a string, its name is the text between the quotes
 fn version_name(state: &mut VisitorState, node: Node) -> Option<SymbolSpan> {
-    if node.is_missing() || node.has_error() {
-        return None;
-    }
-    let name = ustr::Ustr::from(state.slice(node).trim_matches('\''));
-    if name.is_empty() {
+    let version = parse_version(node, state)?;
+    if version.name.is_empty() {
         state.push_error_node(node, 30, "a version must not be empty");
         return None;
     }
-    Some(SymbolSpan {
-        name,
-        span: node.byte_range(),
-    })
+    Some(version)
 }
 
 fn opt_version_restriction(state: &mut VisitorState, node: Node) -> Option<VersionRestriction> {
@@ -970,6 +964,7 @@ fn visit_version_feature(state: &mut VisitorState, seen: &mut Vec<Vec<ustr::Ustr
         let mut cursor = line.walk();
         let from: Vec<Node> = line.children_by_field_name("from", &mut cursor).collect();
         let mut preds = Vec::new();
+        let mut from_spans = Vec::new();
         match (i, from.first()) {
             (0, Some(&from)) => {
                 state.push_error_node(from, 30, "the first line has no predecessor")
@@ -998,7 +993,10 @@ fn visit_version_feature(state: &mut VisitorState, seen: &mut Vec<Vec<ustr::Ustr
                             30,
                             format!("duplicate predecessor {}", name.name),
                         ),
-                        Some(pred) => preds.push(pred),
+                        Some(pred) => {
+                            preds.push(pred);
+                            from_spans.push((pred, node.byte_range()));
+                        }
                     }
                 }
             }
@@ -1022,6 +1020,7 @@ fn visit_version_feature(state: &mut VisitorState, seen: &mut Vec<Vec<ustr::Ustr
                 feature,
                 name,
                 preds,
+                from: std::mem::take(&mut from_spans),
             });
             preds = vec![state.ast.versions.len() - 1];
         }
