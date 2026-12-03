@@ -13,6 +13,8 @@ use hashbrown::HashMap;
 use itertools::Itertools;
 use ropey::Rope;
 use semantic::FileID;
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::path::Component;
 use tokio::time::Instant;
@@ -372,6 +374,28 @@ impl AstDocument {
         (0..self.ast.versions.len())
             .filter(|&i| self.path(self.ast.versions[i].feature) == [feature])
             .collect()
+    }
+    pub fn newest_first(&self, mut versions: Vec<usize>) -> Vec<usize> {
+        let all = self.versions();
+        let mut ancestors: Vec<BTreeSet<usize>> = Vec::with_capacity(all.len());
+        for version in all {
+            let mut found = BTreeSet::new();
+            for &pred in &version.preds {
+                found.insert(pred);
+                found.extend(&ancestors[pred]);
+            }
+            ancestors.push(found);
+        }
+        let mut to_end = vec![0; all.len()];
+        let mut successor: Vec<Option<usize>> = vec![None; all.len()];
+        for i in (0..all.len()).rev() {
+            to_end[i] = successor[i].map_or(0, |distance| distance + 1);
+            for &pred in &all[i].preds {
+                successor[pred] = Some(successor[pred].map_or(to_end[i], |d| d.min(to_end[i])));
+            }
+        }
+        versions.sort_by_key(|&v| (to_end[v], Reverse(ancestors[v].len()), Reverse(v)));
+        versions
     }
     pub fn version_precedes(&self, a: usize, b: usize) -> bool {
         // predecessors are declared first, so they have smaller indices
