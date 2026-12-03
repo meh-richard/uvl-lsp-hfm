@@ -1872,6 +1872,38 @@ mod tests {
     }
 
     #[test]
+    fn predecessor_spans() {
+        let source =
+            "versions\n\tA\n\t\t'1.0', '1.1'\n\t\tfrom '1.0': '2.0', '2.1'\n\t\tfrom '1.1', '2.1': '3.0'\n";
+        let doc = parse(source);
+        let from: Vec<Vec<(&str, &str)>> = doc
+            .versions()
+            .iter()
+            .map(|v| {
+                v.from
+                    .iter()
+                    .map(|(pred, span)| {
+                        (
+                            doc.versions()[*pred].name.name.as_str(),
+                            &source[span.clone()],
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            from,
+            vec![
+                vec![],
+                vec![],
+                vec![("1.0", "'1.0'")],
+                vec![],
+                vec![("1.1", "'1.1'"), ("2.1", "'2.1'")],
+            ]
+        );
+    }
+
+    #[test]
     fn incomplete_lines_are_skipped() {
         let doc = parse("versions\n\tA\n\t\t'1', '2'\n\t\tfrom '1':\n\tB\n\t\t'1.0'\n");
         assert_eq!(
