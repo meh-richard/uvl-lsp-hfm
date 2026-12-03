@@ -566,9 +566,10 @@ async fn ui_event_loop(
                                 .await
                                 .unwrap_or(String::from(""));
 
-                            let values_parsed: HashMap<ModuleSymbol, ConfigValue> = smt_module
+                            let mut values_parsed: HashMap<ModuleSymbol, ConfigValue> = smt_module
                                 .parse_values(&values, &config_module.module)
                                 .collect();
+                            smt::insert_versions(&config_module.module, &mut values_parsed);
 
                             // Store solution in file
                             tokio::task::spawn_blocking(move || {

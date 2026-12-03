@@ -631,10 +631,17 @@ pub fn uvl2smt(module: &Module, config: &HashMap<ModuleSymbol, ConfigValue>) -> 
         .filter(|i| matches!(i.0.sym, Symbol::Feature(..)))
     {
         let var = builder.var(ms);
-        builder.assert.push(Assert(
-            Some(AssertInfo(ms, AssertName::Config)),
-            Expr::Equal(vec![var, val.clone().into()]),
-        ));
+        let version = module.versions_of(ms).into_iter().find(|&i| {
+            matches!(val, ConfigValue::String(name)
+                if module.file(ms.instance).versions()[i].name.name.as_str() == name)
+        });
+        let expr = match version {
+            Some(i) => Expr::And(vec![var, builder.var(ms.instance.sym(Symbol::Version(i)))]),
+            None => Expr::Equal(vec![var, val.clone().into()]),
+        };
+        builder
+            .assert
+            .push(Assert(Some(AssertInfo(ms, AssertName::Config)), expr));
     }
     //encode attributes
     for (m, file) in module.instances() {
@@ -755,6 +762,20 @@ pub fn uvl2smt(module: &Module, config: &HashMap<ModuleSymbol, ConfigValue>) -> 
     SMTModule {
         variables: builder.sym2var,
         asserts: builder.assert,
+    }
+}
+
+pub fn insert_versions(module: &Module, values: &mut HashMap<ModuleSymbol, ConfigValue>) {
+    for (m, file) in module.instances() {
+        for f in file.all_features() {
+            let selected = module.versions_of(m.sym(f)).into_iter().find(|&i| {
+                values.get(&m.sym(Symbol::Version(i))) == Some(&ConfigValue::Bool(true))
+            });
+            if let Some(i) = selected {
+                let name = file.versions()[i].name.name.to_string();
+                values.insert(m.sym(f), ConfigValue::String(name));
+            }
+        }
     }
 }
 

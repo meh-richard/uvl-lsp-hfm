@@ -309,7 +309,7 @@ async fn create_model(
     let mut solver = SmtSolver::new(source, &cancel).await?;
     info!("create model: {:?}", time.elapsed());
     if solver.check_sat().await? {
-        let values = if value | fixed {
+        let mut values = if value | fixed {
             let query = module
                 .variables
                 .iter()
@@ -325,21 +325,20 @@ async fn create_model(
         } else {
             HashMap::new()
         };
-        Ok(SMTModel::SAT {
-            fixed: if fixed {
-                find_fixed(
-                    &mut solver,
-                    base_module,
-                    &module,
-                    values.iter().map(|(k, v)| (*k, v.clone())),
-                    cancel,
-                )
-                .await?
-            } else {
-                HashMap::new()
-            },
-            values,
-        })
+        let fixed = if fixed {
+            find_fixed(
+                &mut solver,
+                base_module,
+                &module,
+                values.iter().map(|(k, v)| (*k, v.clone())),
+                cancel,
+            )
+            .await?
+        } else {
+            HashMap::new()
+        };
+        insert_versions(base_module, &mut values);
+        Ok(SMTModel::SAT { fixed, values })
     } else {
         let core = solver.unsat_core().await?;
         Ok(SMTModel::UNSAT {
