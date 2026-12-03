@@ -676,6 +676,10 @@ mod tests {
     use super::smt_lib::tests::{module, name};
     use super::*;
 
+    const WEBSHOT: &str = "features\n\tWebshot\n\t\toptional\n\t\t\tPdf\n\
+        versions\n\tWebshot\n\t\t'1.0', '2.0'\n\tPdf\n\t\t'1.0', '2.0'\n\
+        constraints\n\tWebshot ['2.0'] => Pdf ['2.0']\n";
+
     async fn dead(files: &[(&str, &str)]) -> Vec<String> {
         let module = module(files);
         let smt = uvl2smt(&module, &HashMap::new());
@@ -710,6 +714,80 @@ mod tests {
             versions\n\tPdf\n\t\t'1.0', '2.0'\n\
             constraints\n\t!Pdf\n";
         assert!(dead(&[("model", dead_feature)]).await.is_empty());
+    }
+
+    fn value(name: &str, value: ConfigValue) -> ConfigEntry {
+        let path = Path {
+            names: vec![name.into()],
+            spans: Vec::new(),
+        };
+        ConfigEntry::Value(path, value)
+    }
+
+    #[test]
+    fn configurations_name_the_version_or_false() {
+        let module = module(&[("model", WEBSHOT)]);
+        let check = |config: ConfigValue| {
+            let mut errors = Vec::new();
+            let (values, _) =
+                module.resolve_config(&vec![value("Webshot", config)], |_, e| errors.push(e));
+            (values.len(), errors.join(""))
+        };
+        assert_eq!(check(ConfigValue::Bool(false)), (1, "".into()));
+        assert_eq!(check(ConfigValue::String("2.0".into())), (1, "".into()));
+        assert_eq!(
+            check(ConfigValue::Bool(true)),
+            (
+                0,
+                "version missing, expected false or one of 1.0, 2.0".into()
+            )
+        );
+        assert_eq!(
+            check(ConfigValue::String("3.0".into())),
+            (0, "unknown version 3.0, expected one of 1.0, 2.0".into())
+        );
+        assert_eq!(
+            check(ConfigValue::Number(1.0)),
+            (0, "expected false or one of 1.0, 2.0".into())
+        );
+    }
+
+    async fn solve(module: &Module, config: &[ConfigEntry]) -> SMTModel {
+        let (values, _) = module.resolve_config(&config.to_vec(), |_, e| panic!("{e}"));
+        let smt = uvl2smt(module, &values);
+        let source = smt.to_source(module);
+        create_model(module, CancellationToken::new(), smt, source, false, true)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn solutions_are_saved_with_their_versions() {
+        if !can_run_z3() {
+            return;
+        }
+        let module = Arc::new(module(&[("model", WEBSHOT)]));
+        let two = ConfigValue::String("2.0".into());
+        let SMTModel::SAT { values, .. } = solve(&module, &[value("Webshot", two)]).await else {
+            panic!("model has no solution");
+        };
+        let saved = ConfigModule {
+            module: module.clone(),
+            values,
+            source_map: Default::default(),
+        }
+        .serialize();
+        let json = serde_json::to_string(&ConfigEntry::Import(Default::default(), saved.clone()));
+        assert_eq!(json.unwrap(), r#"{"Webshot":"2.0","Pdf":"2.0"}"#);
+        assert!(matches!(solve(&module, &saved).await, SMTModel::SAT { .. }));
+        let conflict = [
+            value("Webshot", ConfigValue::String("2.0".into())),
+            value("Pdf", ConfigValue::Bool(false)),
+        ];
+        assert!(matches!(
+            solve(&module, &conflict).await,
+            SMTModel::UNSAT { .. }
+        ));
     }
 
     #[tokio::test]
