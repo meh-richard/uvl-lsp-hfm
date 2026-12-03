@@ -38,6 +38,10 @@
         {
           "type": "unary_expr",
           "named": true
+        },
+        {
+          "type": "versioned_ref",
+          "named": true
         }
       ]
     }
@@ -190,6 +194,10 @@
           {
             "type": "unary_expr",
             "named": true
+          },
+          {
+            "type": "versioned_ref",
+            "named": true
           }
         ]
       },
@@ -277,6 +285,10 @@
           },
           {
             "type": "unary_expr",
+            "named": true
+          },
+          {
+            "type": "versioned_ref",
             "named": true
           }
         ]
@@ -376,6 +388,14 @@
           {
             "type": "typed_feature",
             "named": true
+          },
+          {
+            "type": "version_line",
+            "named": true
+          },
+          {
+            "type": "versions",
+            "named": true
           }
         ]
       }
@@ -455,6 +475,10 @@
         {
           "type": "unary_expr",
           "named": true
+        },
+        {
+          "type": "versioned_ref",
+          "named": true
         }
       ]
     }
@@ -502,6 +526,10 @@
           },
           {
             "type": "unary_expr",
+            "named": true
+          },
+          {
+            "type": "versioned_ref",
             "named": true
           }
         ]
@@ -656,6 +684,10 @@
         },
         {
           "type": "unary_expr",
+          "named": true
+        },
+        {
+          "type": "versioned_ref",
           "named": true
         }
       ]
@@ -823,6 +855,10 @@
           {
             "type": "unary_expr",
             "named": true
+          },
+          {
+            "type": "versioned_ref",
+            "named": true
           }
         ]
       },
@@ -870,6 +906,114 @@
           "named": true
         }
       ]
+    }
+  },
+  {
+    "type": "version_line",
+    "named": true,
+    "fields": {
+      "from": {
+        "multiple": true,
+        "required": false,
+        "types": [
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      },
+      "version": {
+        "multiple": true,
+        "required": true,
+        "types": [
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "versioned_ref",
+    "named": true,
+    "fields": {
+      "begin": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      },
+      "condition": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "?",
+            "named": false
+          }
+        ]
+      },
+      "end": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      },
+      "op": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "-",
+            "named": false
+          },
+          {
+            "type": "<",
+            "named": false
+          },
+          {
+            "type": "<=",
+            "named": false
+          },
+          {
+            "type": ">",
+            "named": false
+          },
+          {
+            "type": ">=",
+            "named": false
+          }
+        ]
+      },
+      "path": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "path",
+            "named": true
+          }
+        ]
+      },
+      "version": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      }
     }
   },
   {
@@ -925,7 +1069,15 @@
     "named": false
   },
   {
+    "type": ":",
+    "named": false
+  },
+  {
     "type": "<",
+    "named": false
+  },
+  {
+    "type": "<=",
     "named": false
   },
   {
@@ -942,6 +1094,14 @@
   },
   {
     "type": ">",
+    "named": false
+  },
+  {
+    "type": ">=",
+    "named": false
+  },
+  {
+    "type": "?",
     "named": false
   },
   {
@@ -1017,6 +1177,10 @@
     "named": true
   },
   {
+    "type": "from",
+    "named": false
+  },
+  {
     "type": "group-cardinality",
     "named": false
   },
@@ -1071,6 +1235,14 @@
   {
     "type": "type-constraints",
     "named": false
+  },
+  {
+    "type": "versioning",
+    "named": false
+  },
+  {
+    "type": "versions",
+    "named": true
   },
   {
     "type": "{",

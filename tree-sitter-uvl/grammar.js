@@ -69,6 +69,8 @@ module.exports = grammar({
             $.cardinality,
             $.incomplete_namespace,
             $.incomplete_ref,
+            $.versions,
+            $.version_line,
 
         ),
         typed_feature: $ => seq(field("type", $.type), field("name", $._any_name)),
@@ -122,7 +124,30 @@ module.exports = grammar({
             $.binary_expr,
             $.function,
             $.string,
+            $.versioned_ref,
         ),
+        version_line: $ => prec(1, seq(
+            optional(seq(
+                "from",
+                field("from", $.string),
+                repeat(seq(",", field("from", $.string))),
+                ":"
+            )),
+            field("version", $.string),
+            repeat(seq(",", field("version", $.string)))
+        )),
+        versioned_ref: $ => seq(
+            optional(field("condition", "?")),
+            field("path", $.path),
+            "[",
+            choice(
+                seq(field("op", choice(">", ">=", "<", "<=")), field("version", $.string)),
+                seq(field("begin", $.string), field("op", "-"), field("end", $.string)),
+                field("version", $.string),
+            ),
+            "]"
+        ),
+        versions: _ => "versions",
         unary_expr: $ => choice(
             prec(PREC.not, seq(
                 field("op", '!'),
@@ -202,6 +227,7 @@ module.exports = grammar({
             'type-constraints',
             'string-constraints',
             'numeric-constraints',
+            'versioning',
             '*'
         ),
         type: $ => choice(
@@ -222,7 +248,7 @@ module.exports = grammar({
         features: _ => "features",
         constraints: _ => "constraints",
         include: _ => "include",
-        _any_name: $ => choice($.name, alias($.string_name, $.name)),
+        _any_name: $ => choice($.name, alias($.string_name, $.name), alias("from", $.name)),
         name: _ => /[_\p{XID_Start}][_\p{XID_Continue}]*/,
         int: _ => /[1-9_][0-9_]*|0/,
     }
