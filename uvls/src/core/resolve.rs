@@ -617,15 +617,8 @@ pub fn estimate_types(
             let mut cursor = node.walk();
             cursor.goto_first_child();
             loop {
-                if node.is_named() {
-                    estimate_types(
-                        node.child_by_field_name("arg").unwrap(),
-                        possible,
-                        source,
-                        ty_map,
-                        file,
-                        root,
-                    );
+                if let Some(arg) = node.child_by_field_name("arg") {
+                    estimate_types(arg, possible, source, ty_map, file, root);
                 }
                 if !cursor.goto_next_sibling() {
                     break;
