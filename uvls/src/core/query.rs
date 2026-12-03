@@ -15,6 +15,7 @@ static EXTRACT_SYNTAX_HIGHLIGHTING_SRC: &str = r#"
  "true"
  "false"
  "cardinality"
+ "from"
  ]@keyword
 (comment) @comment
 
@@ -32,6 +33,7 @@ static EXTRACT_SYNTAX_HIGHLIGHTING_SRC: &str = r#"
     (include)
     (features)
     (imports)
+    (versions)
 ] @keyword
 
 [
@@ -48,6 +50,9 @@ static EXTRACT_SYNTAX_HIGHLIGHTING_SRC: &str = r#"
     "/"
     "!"
     ".."
+    ">="
+    "<="
+    "?"
 ] @operator
 
 (function op:(_) @function)
