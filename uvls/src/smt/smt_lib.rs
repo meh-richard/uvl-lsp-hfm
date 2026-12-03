@@ -957,3 +957,255 @@ fn translate_expr(decl: &ast::ExprDecl, m: InstanceID, builder: &mut SMTBuilder)
         ),
     }
 }
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::smt::{can_run_z3, SmtSolver};
+    use hashbrown::HashSet;
+    use ropey::Rope;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    use tower_lsp::lsp_types::Url;
+
+    const TURTLEBOT: &str = include_str!("../../../examples/hyper-feature-model/turtlebot.uvl");
+
+    pub fn module(files: &[(&str, &str)]) -> Module {
+        let docs: AstFiles = files
+            .iter()
+            .map(|(name, source)| {
+                let source = Rope::from_str(source);
+                let tree = crate::core::parse::parse(&source, None);
+                let uri = Url::parse(&format!("file:///{name}.uvl")).unwrap();
+                let doc = AstDocument::new(source, tree, uri, Instant::now());
+                (doc.id, Arc::new(doc))
+            })
+            .collect();
+        let configs = Default::default();
+        let mut errors = ErrorsAcc {
+            errors: Default::default(),
+            files: &docs,
+            configs: &configs,
+        };
+        let root = RootGraph::new(
+            &docs,
+            &configs,
+            0,
+            &Default::default(),
+            &mut errors,
+            &mut Default::default(),
+        );
+        let id = FileID::new(&format!("file:///{}.uvl", files[0].0));
+        let module = Module::new(id, root.fs(), &root.cache().ast);
+        assert!(module.ok, "{:?}", errors.errors);
+        module
+    }
+
+    pub fn name(module: &Module, ms: ModuleSymbol) -> String {
+        let file = module.file(ms.instance);
+        match ms.sym {
+            Symbol::Version(i) => {
+                let version = &file.versions()[i];
+                let feature = file.path(version.feature)[0];
+                format!("{feature} {}", version.name.name)
+            }
+            sym => file.name(sym).unwrap().to_string(),
+        }
+    }
+
+    async fn solutions(
+        module: &Module,
+        tracked: impl Fn(&str, ModuleSymbol) -> bool,
+    ) -> HashSet<Vec<String>> {
+        let smt = uvl2smt(module, &Default::default());
+        let mut solver = SmtSolver::new(smt.to_source(module), &CancellationToken::new())
+            .await
+            .unwrap();
+        let query = (0..smt.variables.len())
+            .map(|i| format!(" v{i}"))
+            .collect::<String>();
+        let mut found = HashSet::new();
+        while solver.check_sat().await.unwrap() {
+            let values = solver.values(query.clone()).await.unwrap();
+            let solution: Vec<(ModuleSymbol, bool)> = smt
+                .parse_values(&values, module)
+                .filter_map(|(sym, value)| match value {
+                    ConfigValue::Bool(value) if tracked(&name(module, sym), sym) => {
+                        Some((sym, value))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let block = Expr::Or(
+                solution
+                    .iter()
+                    .map(|&(sym, value)| {
+                        Expr::Equal(vec![Expr::Var(smt.var(sym)), Expr::Bool(!value)])
+                    })
+                    .collect(),
+            );
+            let block = smt.assert_to_source(0, &None, &block, false);
+            solver.push(block).await.unwrap();
+            let mut selected: Vec<String> = solution
+                .iter()
+                .filter(|(_, value)| *value)
+                .map(|&(sym, _)| name(module, sym))
+                .collect();
+            selected.sort();
+            assert!(found.insert(selected), "solution found twice");
+            assert!(found.len() < 1000);
+        }
+        found
+    }
+
+    fn allowed(source: &str) -> Vec<Vec<String>> {
+        let module = module(&[("model", source)]);
+        let file = module.file(InstanceID(0));
+        file.constraints()
+            .iter()
+            .map(|constraint| {
+                let (feature, restriction) = constraint.version_restrictions()[0];
+                let target = module.resolve_value(InstanceID(0).sym(feature));
+                allowed_versions(file, &module.versions_of(target), restriction)
+                    .into_iter()
+                    .map(|i| file.versions()[i].name.name.to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    const WEBSHOT: &str = "features\n\tWebshot\n\t\tmandatory\n\t\t\tBrowser\n\
+        \t\toptional\n\t\t\tPdf\n\t\t\tCookies\n\
+        versions\n\
+        \tBrowser\n\t\t'126', '127', '128', '129'\n\
+        \t\tfrom '128': '128.1-esr', '128.2-esr'\n\
+        \t\tfrom '129': 'nightly'\n\
+        \tPdf\n\t\t'1.0', '1.1'\n\
+        \t\tfrom '1.0': '2.0-beta'\n\
+        \t\tfrom '1.1', '2.0-beta': '2.0'\n\
+        constraints\n";
+
+    #[test]
+    fn restrictions_follow_the_predecessors() {
+        let tree = format!(
+            "{WEBSHOT}\
+            \tBrowser ['129']\n\
+            \tBrowser [> '127']\n\
+            \tBrowser [>= '129']\n\
+            \tBrowser [>= '128.1-esr']\n\
+            \tBrowser [< '128.2-esr']\n\
+            \tBrowser [<= '128']\n\
+            \tBrowser ['127' - '128.2-esr']\n"
+        );
+        let expected: [&[&str]; 7] = [
+            &["129"],
+            &["128", "129", "128.1-esr", "128.2-esr", "nightly"],
+            &["129", "nightly"],
+            &["128.1-esr", "128.2-esr"],
+            &["126", "127", "128", "128.1-esr"],
+            &["126", "127", "128"],
+            &["127", "128", "128.1-esr", "128.2-esr"],
+        ];
+        assert_eq!(allowed(&tree), expected);
+    }
+
+    #[test]
+    fn range_leaves_out_merged_side_branches() {
+        let dag = format!(
+            "{WEBSHOT}\
+            \tPdf ['1.1' - '2.0']\n\
+            \tPdf [>= '2.0-beta']\n\
+            \tPdf [< '2.0']\n"
+        );
+        let expected: [&[&str]; 3] = [
+            &["1.1", "2.0"],
+            &["2.0-beta", "2.0"],
+            &["1.0", "1.1", "2.0-beta"],
+        ];
+        assert_eq!(allowed(&dag), expected);
+    }
+
+    #[tokio::test]
+    async fn every_version_combination_is_a_solution() {
+        if !can_run_z3() {
+            return;
+        }
+        let required = module(&[(
+            "model",
+            "features\n\tWebshot\n\t\toptional\n\t\t\tPdf\n\
+            versions\n\tWebshot\n\t\t'1.0', '2.0'\n\tPdf\n\t\t'1.0', '2.0'\n\
+            constraints\n\tWebshot ['2.0'] => Pdf ['2.0']\n",
+        )]);
+        assert_eq!(solutions(&required, |_, _| true).await.len(), 4);
+        let optional = module(&[(
+            "model",
+            "features\n\tWebshot\n\t\toptional\n\t\t\tPdf\n\
+            versions\n\tWebshot\n\t\t'1.0', '2.0'\n\tPdf\n\t\t'1.0', '2.0'\n\
+            constraints\n\tWebshot ['2.0'] => ?Pdf ['2.0']\n",
+        )]);
+        assert_eq!(solutions(&optional, |_, _| true).await.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn webshot_has_62_configurations() {
+        if !can_run_z3() {
+            return;
+        }
+        let source = format!("{WEBSHOT}\tPdf [>= '2.0-beta'] => Browser [>= '128']\n");
+        let webshot = module(&[("model", &source)]);
+        assert_eq!(solutions(&webshot, |_, _| true).await.len(), 62);
+    }
+
+    #[tokio::test]
+    async fn turtlebot_versions_remove_no_feature_selection() {
+        if !can_run_z3() {
+            return;
+        }
+        let turtlebot = module(&[("model", TURTLEBOT)]);
+        let features = solutions(&turtlebot, |_, ms| matches!(ms.sym, Symbol::Feature(..)));
+        assert_eq!(features.await.len(), 30);
+    }
+
+    #[tokio::test]
+    async fn turtlebot_constraints_of_seidl() {
+        if !can_run_z3() {
+            return;
+        }
+        for (operator, pairs) in [("<=", 8), ("<", 6)] {
+            let source = format!(
+                "{TURTLEBOT}\
+                \tInfrared [>= '2.0'] | Ultrasound => Detection [>= '1.1']\n\
+                \tTurtleBot ['1.0' - '1.1'] => Engine [{operator} 'Create 1.2']\n"
+            );
+            let turtlebot = module(&[("model", &source)]);
+            let versions = solutions(&turtlebot, |name, ms| {
+                matches!(ms.sym, Symbol::Version(..))
+                    && (name.starts_with("TurtleBot ") || name.starts_with("Engine "))
+            });
+            assert_eq!(versions.await.len(), pairs);
+        }
+    }
+
+    #[test]
+    fn features_with_cardinality_stay_unversioned() {
+        let model = module(&[(
+            "model",
+            "features\n\tWebshot\n\t\toptional\n\t\t\tCapture cardinality [0..2]\n\
+            \t\t\t\toptional\n\t\t\t\t\tDelay\n\
+            versions\n\tWebshot\n\t\t'1.0'\n\tCapture\n\t\t'1.0', '2.0'\n\tDelay\n\t\t'1.0'\n\
+            constraints\n\tCapture ['1.0']\n\tDelay ['1.0'] => Webshot\n\tWebshot ['1.0']\n",
+        )]);
+        let smt = uvl2smt(&model, &Default::default());
+        let versions = smt
+            .variables
+            .iter()
+            .filter(|ms| matches!(ms.sym, Symbol::Version(..)))
+            .count();
+        let constraints = smt
+            .asserts
+            .iter()
+            .filter(|a| matches!(a.0, Some(AssertInfo(_, AssertName::Constraint))))
+            .count();
+        assert_eq!((versions, constraints), (1, 1));
+    }
+}
