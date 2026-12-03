@@ -75,6 +75,8 @@ struct Ast {
     references: Vec<Reference>,
     groups: Vec<Group>,
     dirs: Vec<Dir>,
+    versions: Vec<Version>,
+    version_entries: Vec<Symbol>,
     structure: TreeMap,
     //The index is stored as a typed radix tree
     index: HashMap<(Symbol, Ustr, SymbolKind), Symbol>,
@@ -343,6 +345,30 @@ impl AstDocument {
     }
     pub fn constraints(&self) -> &[ConstraintDecl] {
         &self.ast.constraints
+    }
+    pub fn version_entries(&self) -> &[Symbol] {
+        &self.ast.version_entries
+    }
+    pub fn versions(&self) -> &[Version] {
+        &self.ast.versions
+    }
+    pub fn versions_of(&self, feature: Ustr) -> Vec<usize> {
+        (0..self.ast.versions.len())
+            .filter(|&i| self.path(self.ast.versions[i].feature) == [feature])
+            .collect()
+    }
+    pub fn version_precedes(&self, a: usize, b: usize) -> bool {
+        // predecessors are declared first, so they have smaller indices
+        let mut reached = vec![false; b + 1];
+        reached[b] = true;
+        for i in (a + 1..=b).rev() {
+            if reached[i] {
+                for &pred in &self.ast.versions[i].preds {
+                    reached[pred] = true;
+                }
+            }
+        }
+        a < b && reached[a]
     }
 
     pub fn imports(&self) -> &[Import] {
