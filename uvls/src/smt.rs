@@ -787,7 +787,7 @@ pub async fn web_view_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::smt_lib::tests::{module, name};
+    use super::smt_lib::tests::{module, name, TURTLEBOT};
     use super::*;
 
     const WEBSHOT: &str = "features\n\tWebshot\n\t\toptional\n\t\t\tPdf\n\
@@ -798,17 +798,10 @@ mod tests {
         let module = module(files);
         let smt = uvl2smt(&module, &HashMap::new());
         let source = smt.to_source(&module);
-        let model = create_model(
-            &module,
-            CancellationToken::new(),
-            smt,
-            source,
-            true,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
+        let cancel = CancellationToken::new();
+        let model = create_model(&module, cancel, smt, source, true, false, false)
+            .await
+            .unwrap();
         let SMTModel::SAT { fixed, .. } = model else {
             panic!("model has no solution");
         };
@@ -878,17 +871,10 @@ mod tests {
         let (values, _) = module.resolve_config(&config.to_vec(), |_, e| panic!("{e}"));
         let smt = uvl2smt(module, &values);
         let source = smt.to_source(module);
-        create_model(
-            module,
-            CancellationToken::new(),
-            smt,
-            source,
-            false,
-            true,
-            false,
-        )
-        .await
-        .unwrap()
+        let cancel = CancellationToken::new();
+        create_model(module, cancel, smt, source, false, true, false)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -918,6 +904,61 @@ mod tests {
             solve(&module, &conflict).await,
             SMTModel::UNSAT { .. }
         ));
+    }
+
+    async fn automatic(config: &[ConfigEntry]) -> HashMap<String, String> {
+        let module = module(&[("model", TURTLEBOT)]);
+        let (values, _) = module.resolve_config(&config.to_vec(), |_, e| panic!("{e}"));
+        let smt = uvl2smt(&module, &values);
+        let source = smt.to_source(&module);
+        let cancel = CancellationToken::new();
+        let model = create_model(&module, cancel, smt, source, false, true, true)
+            .await
+            .unwrap();
+        let SMTModel::SAT { values, .. } = model else {
+            panic!("model has no solution");
+        };
+        values
+            .iter()
+            .filter(|(sym, _)| matches!(sym.sym, Symbol::Feature(..)))
+            .map(|(&sym, value)| (name(&module, sym), value.to_string()))
+            .collect()
+    }
+
+    fn expected(values: &[(&str, &str)]) -> HashMap<String, String> {
+        values
+            .iter()
+            .map(|&(feature, value)| (feature.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_needed_features_are_selected_in_their_newest_version() {
+        if !can_run_z3() {
+            return;
+        }
+        let nothing_chosen = expected(&[
+            ("TurtleBot", "2.1"),
+            ("Engine", "Kobuki 1.0"),
+            ("Movement", "2.0"),
+            ("Keyboard", "1.0"),
+            ("Gamepad", "false"),
+            ("Autonomous", "false"),
+            ("Webservice", "1.1"),
+            ("Detection", "false"),
+            ("Bump", "false"),
+            ("Infrared", "false"),
+            ("Ultrasound", "false"),
+        ]);
+        assert_eq!(automatic(&[]).await, nothing_chosen);
+        let child = value("Bump", ConfigValue::String("1.0".into()));
+        let values = automatic(&[child]).await;
+        assert_eq!(values["Detection"], "1.1");
+        assert_eq!(values["Autonomous"], "false");
+        let older = value("TurtleBot", ConfigValue::String("1.0".into()));
+        let values = automatic(&[older]).await;
+        assert_eq!(values["TurtleBot"], "1.0");
+        assert_eq!(values["Engine"], "Kobuki 1.0");
     }
 
     #[tokio::test]

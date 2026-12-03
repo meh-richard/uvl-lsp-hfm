@@ -989,7 +989,7 @@ pub mod tests {
     use tokio_util::sync::CancellationToken;
     use tower_lsp::lsp_types::Url;
 
-    const TURTLEBOT: &str = include_str!("../../../examples/hyper-feature-model/turtlebot.uvl");
+    pub const TURTLEBOT: &str = include_str!("../../../examples/hyper-feature-model/turtlebot.uvl");
 
     pub fn module(files: &[(&str, &str)]) -> Module {
         let docs: AstFiles = files
@@ -1128,6 +1128,30 @@ pub mod tests {
             &["127", "128", "128.1-esr", "128.2-esr"],
         ];
         assert_eq!(allowed(&tree), expected);
+    }
+
+    #[test]
+    fn newer_versions_come_first() {
+        let module = module(&[("model", WEBSHOT)]);
+        let file = module.file(InstanceID(0));
+        let browser = file.versions_of("Browser".into());
+        let order: Vec<&str> = file
+            .newest_first(browser)
+            .into_iter()
+            .map(|i| file.versions()[i].name.name.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "nightly",
+                "128.2-esr",
+                "128.1-esr",
+                "129",
+                "128",
+                "127",
+                "126"
+            ]
+        );
     }
 
     #[test]
