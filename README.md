@@ -60,9 +60,28 @@ constraints
 - The language level is `Boolean.versioning`.
 - The versions of an imported feature are declared in its own model and can be used as `s.A [>= '1.0']`.
 - The editor supports highlighting, folding, error messages, completion, go to definition, references and rename for versions.
-- z3 does not analyse versions yet. Constraints with versions are left out of the analysis and the configuration editor.
+- z3 analyses versions: a selected feature has exactly one version. A range holds every version on a path of predecessors from `'v'` to `'w'`, so a side branch merged in on the way is not part of it. A version that no configuration can select is reported as `dead version`.
+- Features with a feature cardinality, or below one, are not analysed yet. Constraints restricting their versions are ignored.
 
-The whole model from Figure 1 of the paper is in [examples/hyper-feature-model/turtlebot.uvl](examples/hyper-feature-model/turtlebot.uvl).
+In a configuration, a feature with versions has the version it is selected in, or `false`:
+
+```json
+{
+	"file": "turtlebot.uvl",
+	"config": {
+		"TurtleBot": "2.0",
+		"Engine": "Kobuki 1.0",
+		"Webservice": false
+	}
+}
+```
+
+- `true` is reported as a missing version, an unknown text as an unknown version.
+- The configuration editor shows a dropdown for features with versions. Everything you did not choose is filled in automatically: only needed features are selected, each in its newest version that still works, decided from the root downwards. A version is newer the closer it is to the end of its development line, then the more predecessors it has, then the later it is declared.
+- Your own choices are highlighted and cleared with the x.
+- `Save` stores your own choices only. `Save All` stores the automatic solution. `Generate n configurations` stores complete solutions, and every combination of versions is a configuration of its own.
+
+The whole model from Figure 1 of the paper is in [examples/hyper-feature-model/turtlebot.uvl](examples/hyper-feature-model/turtlebot.uvl), a complete configuration of it in [examples/hyper-feature-model/turtlebot.uvl.json](examples/hyper-feature-model/turtlebot.uvl.json).
 
 
 ## Z3 Support
