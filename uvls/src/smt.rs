@@ -404,7 +404,7 @@ async fn select_automatically(
 }
 
 /// Creator for SMTModel
-async fn create_model(
+pub async fn create_model(
     base_module: &Module,
     cancel: CancellationToken,
     module: SMTModule,

@@ -17,7 +17,7 @@
 use crate::{
     core::*,
     ide,
-    smt::{self, uvl2smt, SmtSolver},
+    smt::{self, uvl2smt},
 };
 use axum::{
     extract::{ws::WebSocketUpgrade, Path},
@@ -554,59 +554,43 @@ async fn ui_event_loop(
 
                 let config_module = tx_config.borrow().module.clone();
                 let smt_module = uvl2smt(&config_module.module, &config_module.values);
-                let solver = SmtSolver::new(
-                    smt_module.to_source(&config_module),
-                    &CancellationToken::new(),
+                let source = smt_module.to_source(&config_module);
+                let model = smt::create_model(
+                    &config_module.module,
+                    CancellationToken::new(),
+                    smt_module,
+                    source,
+                    false,
+                    true,
+                    true,
                 )
                 .await;
 
-                match solver {
-                    Ok(mut smt_solver) => match smt_solver.check_sat().await {
-                        Ok(true) => {
-                            let query = smt_module
-                                .variables
-                                .iter()
-                                .enumerate()
-                                .fold(String::new(), |acc, (i, _)| format!("{acc} v{i}"));
+                if let Ok(smt::SMTModel::SAT { values, .. }) = model {
+                    // Store solution in file
+                    tokio::task::spawn_blocking(move || {
+                        let config_module = ConfigModule {
+                            module: config_module.module.clone(),
+                            values,
+                            source_map: Default::default(),
+                        };
 
-                            let values = smt_solver
-                                .values(query.clone())
-                                .await
-                                .unwrap_or(String::from(""));
-
-                            let mut values_parsed: HashMap<ModuleSymbol, ConfigValue> = smt_module
-                                .parse_values(&values, &config_module.module)
-                                .collect();
-                            smt::insert_versions(&config_module.module, &mut values_parsed);
-
-                            // Store solution in file
-                            tokio::task::spawn_blocking(move || {
-                                let config_module = ConfigModule {
-                                    module: config_module.module.clone(),
-                                    values: values_parsed.clone(),
-                                    source_map: Default::default(),
-                                };
-
-                                if !config_module.ok {
-                                    return;
-                                }
-                                let ser = config_module.serialize();
-                                #[derive(Serialize)]
-                                struct RawConfig {
-                                    file: String,
-                                    config: ConfigEntry,
-                                }
-                                let config = RawConfig {
-                                    file: tgt_path,
-                                    config: ConfigEntry::Import(Default::default(), ser),
-                                };
-                                let out = serde_json::to_string_pretty(&config).unwrap();
-                                let _ = std::fs::write(output_name, out);
-                            });
+                        if !config_module.ok {
+                            return;
                         }
-                        _ => {}
-                    },
-                    _ => (),
+                        let ser = config_module.serialize();
+                        #[derive(Serialize)]
+                        struct RawConfig {
+                            file: String,
+                            config: ConfigEntry,
+                        }
+                        let config = RawConfig {
+                            file: tgt_path,
+                            config: ConfigEntry::Import(Default::default(), ser),
+                        };
+                        let out = serde_json::to_string_pretty(&config).unwrap();
+                        let _ = std::fs::write(output_name, out);
+                    });
                 }
             }
             UIAction::Save => {
