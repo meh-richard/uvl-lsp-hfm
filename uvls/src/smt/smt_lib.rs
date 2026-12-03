@@ -18,6 +18,7 @@ pub enum AssertName {
     GroupMin,
     GroupMax,
     RootFeature,
+    Version,
 }
 impl Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,6 +36,7 @@ impl Display for AssertName {
             Self::GroupMax => write!(f, "upper bound"),
             Self::GroupMember => write!(f, "group member"),
             Self::RootFeature => write!(f, "root feature are always required"),
+            Self::Version => write!(f, "version selection"),
         }
     }
 }
@@ -484,6 +486,74 @@ impl<'a> SMTBuilder<'a> {
         self.sym2var.insert(ms);
         Expr::Var(self.sym2var.len() - 1)
     }
+    fn push_versions(&mut self) {
+        let module = self.module;
+        for (m, file) in module.instances() {
+            for f in file.all_features() {
+                for i in module.versions_of(m.sym(f)) {
+                    self.push_var(m.sym(Symbol::Version(i)));
+                }
+            }
+        }
+    }
+    fn version_asserts(&mut self) {
+        let module = self.module;
+        for (m, file) in module.instances() {
+            for f in file.all_features() {
+                let versions = module.versions_of(m.sym(f));
+                let Some(&first) = versions.first() else {
+                    continue;
+                };
+                let vars: Vec<Expr> = versions
+                    .iter()
+                    .map(|&i| self.var(m.sym(Symbol::Version(i))))
+                    .collect();
+                let info = AssertInfo(m.sym(Symbol::Version(first)), AssertName::Version);
+                let selected = self.pseudo_bool(m.sym(f));
+                self.assert.push(Assert(
+                    Some(info.clone()),
+                    Expr::Equal(vec![selected, Expr::Or(vars.clone())]),
+                ));
+                self.assert.push(Assert(Some(info), Expr::AtMost(1, vars)));
+            }
+        }
+    }
+}
+fn is_encodable(module: &Module, m: InstanceID, decl: &ast::ConstraintDecl) -> bool {
+    decl.version_restrictions().iter().all(|(feature, _)| {
+        !module
+            .versions_of(module.resolve_value(m.sym(*feature)))
+            .is_empty()
+    })
+}
+fn allowed_versions(
+    file: &AstDocument,
+    versions: &[usize],
+    restriction: &ast::VersionRestriction,
+) -> Vec<usize> {
+    use ast::VersionRestriction as R;
+    let find = |name: &ast::SymbolSpan| {
+        versions
+            .iter()
+            .copied()
+            .find(|&i| file.versions()[i].name.name == name.name)
+    };
+    let at_least = |bound: usize, v: usize| v == bound || file.version_precedes(bound, v);
+    let at_most = |bound: usize, v: usize| v == bound || file.version_precedes(v, bound);
+    versions
+        .iter()
+        .copied()
+        .filter(|&v| match restriction {
+            R::Exact(a) => find(a) == Some(v),
+            R::Greater(a) => find(a).is_some_and(|a| file.version_precedes(a, v)),
+            R::GreaterEq(a) => find(a).is_some_and(|a| at_least(a, v)),
+            R::Less(a) => find(a).is_some_and(|a| file.version_precedes(v, a)),
+            R::LessEq(a) => find(a).is_some_and(|a| at_most(a, v)),
+            R::Range(a, b) => find(a)
+                .zip(find(b))
+                .is_some_and(|(a, b)| at_least(a, v) && at_most(b, v)),
+        })
+        .collect()
 }
 impl Into<Expr> for ConfigValue {
     fn into(self) -> Expr {
@@ -553,6 +623,8 @@ pub fn uvl2smt(module: &Module, config: &HashMap<ModuleSymbol, ConfigValue>) -> 
             }
         }
     }
+    builder.push_versions();
+    builder.version_asserts();
     //set config features
     for (&ms, val) in config
         .iter()
@@ -670,7 +742,7 @@ pub fn uvl2smt(module: &Module, config: &HashMap<ModuleSymbol, ConfigValue>) -> 
     for (m, file) in module.instances() {
         for c in file
             .all_constraints()
-            .filter(|c| !file.constraint(*c).unwrap().has_version())
+            .filter(|c| is_encodable(module, m, file.constraint(*c).unwrap()))
         {
             let expr = translate_constraint(file.constraint(c).unwrap(), m, &mut builder, file);
             builder.assert.push(Assert(
@@ -713,11 +785,12 @@ pub fn uvl2smt_constraints(module: &Module) -> SMTModule {
             });
         }
     }
+    builder.push_versions();
     //encode constraints
     for (m, file) in module.instances() {
         for c in file
             .all_constraints()
-            .filter(|c| !file.constraint(*c).unwrap().has_version())
+            .filter(|c| is_encodable(module, m, file.constraint(*c).unwrap()))
         {
             let expr = translate_constraint(file.constraint(c).unwrap(), m, &mut builder, file);
             builder.assert.push(Assert(
@@ -740,8 +813,29 @@ fn translate_constraint(
     ast: &AstDocument,
 ) -> Expr {
     match &decl.content {
-        ast::Constraint::Version { .. } => {
-            unreachable!("constraints with versions are not translated")
+        ast::Constraint::Version {
+            feature,
+            restriction,
+            conditional,
+        } => {
+            let module = builder.module;
+            let target = module.resolve_value(m.sym(*feature));
+            let versions = module.versions_of(target);
+            let vars: Vec<Expr> =
+                allowed_versions(module.file(target.instance), &versions, restriction)
+                    .into_iter()
+                    .map(|i| builder.var(target.instance.sym(Symbol::Version(i))))
+                    .collect();
+            let restricted = if vars.is_empty() {
+                Expr::Bool(false)
+            } else {
+                Expr::Or(vars)
+            };
+            if *conditional {
+                Expr::Implies(vec![builder.pseudo_bool(target), restricted])
+            } else {
+                restricted
+            }
         }
         ast::Constraint::Ref(sym) => {
             let module_symbol: ModuleSymbol = builder.module.resolve_value(m.sym(*sym));

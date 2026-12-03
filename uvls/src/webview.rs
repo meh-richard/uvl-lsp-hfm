@@ -726,10 +726,10 @@ async fn ui_event_loop(
                             state.solver_active = false
                         });
                         for (k, v) in values {
-                            let entry = &mut entries[&k];
-
-                            entry.unsat(false);
-                            entry.update_smt(Some(v));
+                            if let Some(entry) = entries.get_mut(&k) {
+                                entry.unsat(false);
+                                entry.update_smt(Some(v));
+                            }
                         }
                     }
                     smt::SMTModel::UNSAT { reasons } => {
@@ -747,7 +747,9 @@ async fn ui_event_loop(
                                     k,
                                     smt::AssertName::Config | smt::AssertName::Attribute,
                                 ) => {
-                                    entries[&k].unsat(true);
+                                    if let Some(entry) = entries.get_mut(&k) {
+                                        entry.unsat(true);
+                                    }
                                 }
                                 _ => {}
                             }

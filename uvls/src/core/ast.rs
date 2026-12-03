@@ -287,6 +287,22 @@ impl AstDocument {
         }
         Symbol::Root
     }
+    pub fn under_cardinality(&self, mut sym: Symbol) -> bool {
+        loop {
+            if let Symbol::Feature(i) = sym {
+                if matches!(
+                    self.ast.features[i].cardinality,
+                    Some(Cardinality::Range(..))
+                ) {
+                    return true;
+                }
+            }
+            match self.parent(sym, false) {
+                Some(parent) => sym = parent,
+                None => return false,
+            }
+        }
+    }
     pub fn name(&self, sym: Symbol) -> Option<Ustr> {
         self.ast.name(sym)
     }
@@ -574,6 +590,7 @@ impl AstDocument {
             },
             Symbol::Import(..) => Some(Type::Namespace),
             Symbol::Dir(..) => Some(Type::Namespace),
+            Symbol::Version(..) => Some(Type::Bool),
             _ => None,
         }
     }
