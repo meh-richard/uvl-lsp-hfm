@@ -671,3 +671,66 @@ pub async fn web_view_handler(
         state.changed().await?;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::smt_lib::tests::{module, name};
+    use super::*;
+
+    async fn dead(files: &[(&str, &str)]) -> Vec<String> {
+        let module = module(files);
+        let smt = uvl2smt(&module, &HashMap::new());
+        let source = smt.to_source(&module);
+        let model = create_model(&module, CancellationToken::new(), smt, source, true, false)
+            .await
+            .unwrap();
+        let SMTModel::SAT { fixed, .. } = model else {
+            panic!("model has no solution");
+        };
+        let mut dead: Vec<String> = dead_versions(&module, &fixed)
+            .into_iter()
+            .map(|(file, version)| {
+                let (instance, _) = module.instances().find(|(_, f)| f.id == file).unwrap();
+                name(&module, instance.sym(Symbol::Version(version)))
+            })
+            .collect();
+        dead.sort();
+        dead
+    }
+
+    #[tokio::test]
+    async fn versions_no_configuration_can_select_are_dead() {
+        if !can_run_z3() {
+            return;
+        }
+        let model = "features\n\tWebshot\n\t\tmandatory\n\t\t\tBrowser\n\
+            versions\n\tBrowser\n\t\t'127', '128', '129'\n\
+            constraints\n\tBrowser [< '129']\n";
+        assert_eq!(dead(&[("model", model)]).await, ["Browser 129"]);
+        let dead_feature = "features\n\tWebshot\n\t\toptional\n\t\t\tPdf\n\
+            versions\n\tPdf\n\t\t'1.0', '2.0'\n\
+            constraints\n\t!Pdf\n";
+        assert!(dead(&[("model", dead_feature)]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn versions_of_a_submodel_need_to_be_dead_in_every_instance() {
+        if !can_run_z3() {
+            return;
+        }
+        let browser = "features\n\tBrowser\nversions\n\tBrowser\n\t\t'127', '128'\n";
+        let main = |constraints: &str| {
+            format!(
+                "imports\n\tbrowser as desktop\n\tbrowser as mobile\n\
+                features\n\tWebshot\n\t\tmandatory\n\t\t\tdesktop.Browser\n\t\t\tmobile.Browser\n\
+                constraints\n{constraints}"
+            )
+        };
+        let one = main("\tdesktop.Browser ['127']\n");
+        let files = [("model", one.as_str()), ("browser", browser)];
+        assert!(dead(&files).await.is_empty());
+        let both = main("\tdesktop.Browser ['127']\n\tmobile.Browser ['127']\n");
+        let files = [("model", both.as_str()), ("browser", browser)];
+        assert_eq!(dead(&files).await, ["Browser 128"]);
+    }
+}
