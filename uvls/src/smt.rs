@@ -404,7 +404,7 @@ async fn select_automatically(
 }
 
 /// Creator for SMTModel
-async fn create_model(
+pub async fn create_model(
     base_module: &Module,
     cancel: CancellationToken,
     module: SMTModule,
@@ -421,7 +421,7 @@ async fn create_model(
             select_automatically(&mut solver, base_module, &module).await?;
             solver.check_sat().await?;
         }
-        let values = if value | fixed {
+        let mut values = if value | fixed {
             let query = module
                 .variables
                 .iter()
@@ -437,21 +437,20 @@ async fn create_model(
         } else {
             HashMap::new()
         };
-        Ok(SMTModel::SAT {
-            fixed: if fixed {
-                find_fixed(
-                    &mut solver,
-                    base_module,
-                    &module,
-                    values.iter().map(|(k, v)| (*k, v.clone())),
-                    cancel,
-                )
-                .await?
-            } else {
-                HashMap::new()
-            },
-            values,
-        })
+        let fixed = if fixed {
+            find_fixed(
+                &mut solver,
+                base_module,
+                &module,
+                values.iter().map(|(k, v)| (*k, v.clone())),
+                cancel,
+            )
+            .await?
+        } else {
+            HashMap::new()
+        };
+        insert_versions(base_module, &mut values);
+        Ok(SMTModel::SAT { fixed, values })
     } else {
         let core = solver.unsat_core().await?;
         Ok(SMTModel::UNSAT {

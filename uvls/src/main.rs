@@ -54,7 +54,7 @@ mod ide;
 mod smt;
 mod webview;
 use crate::core::*;
-use crate::smt::{smt_lib::Expr, uvl2smt, SmtSolver};
+use crate::smt::{insert_versions, smt_lib::Expr, uvl2smt, SmtSolver};
 
 /// Settings for some client config.
 ///
@@ -521,9 +521,11 @@ impl LanguageServer for Backend {
                                         smt_module.parse_values(&values, &module).collect();
 
                                     // Store solution in file
+                                    let mut config_values = values_parsed.clone();
+                                    insert_versions(&module, &mut config_values);
                                     let config_module = ConfigModule {
                                         module: Arc::new(module.clone()),
-                                        values: values_parsed.clone(),
+                                        values: config_values,
                                         source_map: Default::default(),
                                     };
                                     let uri = uri.clone();
@@ -574,9 +576,7 @@ impl LanguageServer for Backend {
                                         let mut assertion: Vec<Expr> = vec![];
                                         values_parsed.into_iter().for_each(|(sym, config)| {
                                             match config {
-                                                ConfigValue::Bool(bool)
-                                                    if !matches!(sym.sym, Symbol::Version(..)) =>
-                                                {
+                                                ConfigValue::Bool(bool) => {
                                                     assertion.push(Expr::Equal(vec![
                                                         Expr::Var(
                                                             smt_module

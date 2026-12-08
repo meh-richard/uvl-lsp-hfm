@@ -6,6 +6,7 @@
 use crate::ast::Type;
 use crate::module::ModuleSymbol;
 use crate::webview::*;
+use ustr::Ustr;
 /// Render UVL content to HTML
 fn Spinner(cx: Scope) -> Element {
     cx.render(rsx! {
@@ -233,10 +234,112 @@ fn ConfigInput<'a>(cx: Scope<'a, ConfigInputProps<'a>>) -> Element {
 }
 
 #[inline_props]
+fn VersionInput(
+    cx: Scope,
+    versions: Vec<Ustr>,
+    #[props(!optional)] config: Option<ConfigValue>,
+    #[props(!optional)] base: Option<ConfigValue>,
+    unsat: bool,
+    sym: ModuleSymbol,
+    tag: u8,
+) -> Element {
+    let tx = use_coroutine_handle::<UIAction>(cx).unwrap();
+    let chosen = match config {
+        Some(ConfigValue::String(name)) => versions.iter().position(|v| v.as_str() == name),
+        _ => None,
+    };
+    let off = matches!(config, Some(ConfigValue::Bool(false)));
+    let automatic = match base {
+        Some(ConfigValue::String(version)) => version.clone(),
+        Some(ConfigValue::Bool(false)) => "not selected".to_string(),
+        _ => "?".to_string(),
+    };
+    let class = if config.is_some() {
+        "version-select chosen"
+    } else {
+        "version-select"
+    };
+    let options = versions.iter().enumerate().map(move |(i, name)| {
+        rsx! {
+            option {
+                key:"{i}",
+                value:"{i}",
+                selected:chosen == Some(i),
+                "{name}"
+            }
+        }
+    });
+    cx.render(rsx! {
+        div{
+            class:"config",
+            select{
+                class:"{class}",
+                onchange:move |e|{
+                    match e.value.as_str() {
+                        "unset" => tx.send(UIAction::Unset(*sym,*tag)),
+                        "off" => tx.send(UIAction::Set(*sym,*tag,ConfigValue::Bool(false))),
+                        index => {
+                            if let Some(name) = index.parse().ok().and_then(|i: usize| versions.get(i)) {
+                                let version = ConfigValue::String(name.to_string());
+                                tx.send(UIAction::Set(*sym,*tag,version));
+                            }
+                        }
+                    }
+                },
+                option{ value:"unset", selected:config.is_none(), "{automatic}" }
+                optgroup{
+                    label:"your choice",
+                    option{ value:"off", selected:off, "not selected" }
+                    options
+                }
+            }
+            if config.is_some(){
+                rsx!{button{
+                    class:"delete-btn",
+                    onclick:move |_|{
+                        tx.send(UIAction::Unset(*sym,*tag));
+                    },
+                    Icon{icon:Icon::CircleCross,class:"btn-icon"}
+                }}
+            }
+            if *unsat{
+                rsx!{span{
+                    class:"unsat",
+                    "UNSAT CONFIG"
+                }}
+            }
+        }
+    })
+}
+
+#[inline_props]
 fn Value(cx: Scope, value: UIEntryValue, sym: ModuleSymbol, tag: u8) -> Element {
     match value {
         UIEntryValue::Attributes(..) => None,
         UIEntryValue::File { .. } => None,
+        UIEntryValue::Feature {
+            versions,
+            config,
+            smt_value,
+            unsat,
+            ..
+        }
+        | UIEntryValue::Link {
+            versions,
+            config,
+            smt_value,
+            unsat,
+            ..
+        } if !versions.is_empty() => cx.render(rsx! {
+            VersionInput{
+                versions:versions.clone(),
+                config:config.clone(),
+                base:smt_value.clone(),
+                unsat:*unsat,
+                sym:*sym,
+                tag:*tag,
+            }
+        }),
         UIEntryValue::Feature {
             config,
             smt_value,
@@ -431,6 +534,7 @@ where
                     smt_value,
                     ty,
                     unsat,
+                    versions,
                     ..
                 } = &state.entries[tgt].value
                 else {
@@ -447,7 +551,8 @@ where
                             config:config.clone(),
                             smt_value:smt_value.clone(),
                             ty:*ty,
-                            unsat:*unsat
+                            unsat:*unsat,
+                            versions:versions.clone()
                         }
                     },leaf:leaf,sym:*tgt,key:"{k:?}",tag:tag}
                 }

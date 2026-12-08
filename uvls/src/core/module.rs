@@ -220,7 +220,17 @@ impl Module {
                                 file.get_all_entities(&path.names).iter().nth(offset)
                             {
                                 let sym = sym_ref.clone();
-                                if file.type_of(sym).unwrap() == val.ty() {
+                                let ms = ModuleSymbol { instance, sym };
+                                let versions = self.versions_of(ms);
+                                if !versions.is_empty() {
+                                    match self.version_error(ms, &versions, val) {
+                                        Some(message) => err(path.range(), message),
+                                        None => {
+                                            out.insert(ms, val.clone());
+                                            out_span.insert(ms, path.range());
+                                        }
+                                    }
+                                } else if file.type_of(sym).unwrap() == val.ty() {
                                     out.insert(ModuleSymbol { instance, sym }, val.clone());
                                     out_span.insert(ModuleSymbol { instance, sym }, path.range());
                                 } else {
@@ -301,6 +311,30 @@ impl Module {
                 file.versions_of(name)
             }
             _ => Vec::new(),
+        }
+    }
+    fn version_error(
+        &self,
+        feature: ModuleSymbol,
+        versions: &[usize],
+        value: &ConfigValue,
+    ) -> Option<String> {
+        let file = self.file(feature.instance);
+        let names: Vec<&str> = versions
+            .iter()
+            .map(|&i| file.versions()[i].name.name.as_str())
+            .collect();
+        let expected = names.join(", ");
+        match value {
+            ConfigValue::Bool(false) => None,
+            ConfigValue::String(name) if names.contains(&name.as_str()) => None,
+            ConfigValue::String(name) => Some(format!(
+                "unknown version {name}, expected one of {expected}"
+            )),
+            ConfigValue::Bool(true) => Some(format!(
+                "version missing, expected false or one of {expected}"
+            )),
+            _ => Some(format!("expected false or one of {expected}")),
         }
     }
     pub fn type_of(&self, sym: ModuleSymbol) -> Type {
