@@ -108,8 +108,25 @@ pub enum CompletionEnv {
     ConfigEntryKey,
     ConfigRootKey,
     ConfigModelPath,
-    ConfigEntryValue { target: Vec<Ustr> },
-    Aggregate { context: Option<Path> },
+    ConfigEntryValue {
+        target: Vec<Ustr>,
+    },
+    Aggregate {
+        context: Option<Path>,
+    },
+    VersionFeature,
+    VersionLine,
+    VersionPredecessor {
+        feature: Ustr,
+        line_start: usize,
+        listed: Vec<Ustr>,
+    },
+    VersionRestriction {
+        feature: Vec<Ustr>,
+        operators: bool,
+        after: Option<Ustr>,
+    },
+    VersionConditional,
 }
 impl CompletionEnv {
     //FIlter completions according to kind
@@ -144,6 +161,7 @@ pub enum Section {
     TopLevel,
     Unknown,
     Attribute,
+    Versions,
 }
 pub fn find_section(node: Node) -> Section {
     match node.kind() {
@@ -152,6 +170,7 @@ pub fn find_section(node: Node) -> Section {
             "include" => Section::Include,
             "imports" => Section::Imports,
             "features" => Section::Features,
+            "versions" => Section::Versions,
             _ => find_section(node.parent().unwrap()),
         },
         "source_file" => Section::TopLevel,
@@ -361,6 +380,7 @@ fn estimate_env(node: Node, source: &Rope, pos: &Position) -> Option<CompletionE
             }
         }
         Section::Attribute => Some(CompletionEnv::SomeName),
+        Section::Versions => None,
         Section::Unknown => Some(CompletionEnv::Any),
     }
 }
@@ -451,11 +471,173 @@ pub fn longest_path<'a>(node: Node<'a>, source: &Rope) -> Option<(Path, Node<'a>
         parse::parse_or_lang_lvl(node, source).map(|p| (p, node))
     }
 }
+fn section_by_indentation(source: &Rope, line: usize) -> Section {
+    let header = (0..line)
+        .rev()
+        .map(|i| source.line(i).to_string())
+        .find(|l| {
+            !l.trim().is_empty() && !l.starts_with(char::is_whitespace) && !l.starts_with("//")
+        });
+    match header.as_deref().and_then(|l| l.split_whitespace().next()) {
+        Some("constraints") => Section::Constraints,
+        Some("versions") => Section::Versions,
+        _ => Section::Unknown,
+    }
+}
+
+/// The characters of a line that are not part of a version or string in single quotes
+fn unquoted(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut quoted = false;
+    text.char_indices().filter(move |&(_, c)| {
+        let outside = !quoted && c != '\'';
+        quoted ^= c == '\'';
+        outside
+    })
+}
+
+fn version_query(source: &Rope, tree: &Tree, pos: &Position) -> Option<CompletionQuery> {
+    let line_index = pos.line as usize;
+    let line = source.get_line(line_index)?;
+    let cursor = line.utf16_cu_to_char(pos.character as usize);
+    let text: String = line.slice(..cursor).into();
+    let quote_follows = line.slice(cursor..).chars().next() == Some('\'');
+    let line_start = source.line_to_byte(line_index);
+    let (offset, node) = position_to_node(source, tree, pos);
+    let query = |env: CompletionEnv, start: usize| {
+        let typed = &text[start..];
+        // a closing quote added by the editor is replaced together with the typed text
+        let open = typed.matches('\'').count() % 2 == 1;
+        let end = line_start + text.len() + usize::from(open && quote_follows);
+        Some(CompletionQuery {
+            offset,
+            prefix: Vec::new(),
+            postfix: typed.into(),
+            env,
+            format: CompletionFormatter::UVL {
+                postfix_range: lsp_range(line_start + start..end, source)?,
+            },
+        })
+    };
+    let section = match find_section(node) {
+        Section::Unknown | Section::TopLevel => section_by_indentation(source, line_index),
+        section => section,
+    };
+    match section {
+        Section::Constraints => {
+            // the innermost [ that is still open
+            let mut brackets = Vec::new();
+            for (i, c) in unquoted(&text) {
+                match c {
+                    '[' => brackets.push(i),
+                    ']' => {
+                        brackets.pop();
+                    }
+                    _ => {}
+                }
+            }
+            let restricted = Regex::new(r"((?:\w+\.)*\w+)\s*$").unwrap();
+            if let Some((bracket, m)) = brackets
+                .last()
+                .and_then(|&i| restricted.captures(&text[..i]).map(|m| (i, m)))
+                .filter(|(_, m)| &m[1] != "constraints")
+            {
+                let feature: Vec<Ustr> = m[1].split('.').map(Ustr::from).collect();
+                let start = bracket + 1;
+                let inner = &text[start..];
+                let operator = Regex::new(r"^\s*(>=|<=|>|<)\s*").unwrap();
+                let range = Regex::new(r"^\s*'([^']*)'\s*-\s*").unwrap();
+                if let Some(op) = operator.find(inner) {
+                    return query(
+                        CompletionEnv::VersionRestriction {
+                            feature,
+                            operators: false,
+                            after: None,
+                        },
+                        start + op.end(),
+                    );
+                }
+                if let Some(begin) = range.captures(inner) {
+                    return query(
+                        CompletionEnv::VersionRestriction {
+                            feature,
+                            operators: false,
+                            after: Some(begin[1].into()),
+                        },
+                        start + begin.get(0).unwrap().end(),
+                    );
+                }
+                let typed = inner.trim_start();
+                return query(
+                    CompletionEnv::VersionRestriction {
+                        feature,
+                        operators: typed.is_empty(),
+                        after: None,
+                    },
+                    text.len() - typed.len(),
+                );
+            }
+            let conditional = Regex::new(r"\?\s*((?:\w+\.)*\w*)$").unwrap();
+            let m = conditional.captures(&text)?;
+            query(CompletionEnv::VersionConditional, m.get(1).unwrap().start())
+        }
+        Section::Versions => {
+            let indent = |l: &str| l.len() - l.trim_start().len();
+            let current = indent(&text);
+            if current == 0 {
+                return None;
+            }
+            let above: Vec<String> = (0..line_index)
+                .rev()
+                .map(|i| source.line(i).to_string())
+                .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
+                .collect();
+            let parent = above.iter().position(|l| indent(l) < current)?;
+            if indent(&above[parent]) == 0 {
+                return query(CompletionEnv::VersionFeature, current);
+            }
+            let rest = &text[current..];
+            if let Some(from) = Regex::new(r"^from\s+").unwrap().find(rest) {
+                let list = &rest[from.end()..];
+                if unquoted(list).any(|(_, c)| c == ':') {
+                    return None;
+                }
+                // the entry behind the last comma is being typed, the others are listed
+                let last = unquoted(list)
+                    .filter(|&(_, c)| c == ',')
+                    .last()
+                    .map_or(0, |(i, _)| i + 1);
+                let version = Regex::new(r"'([^']*)'").unwrap();
+                let listed = version
+                    .captures_iter(&list[..last])
+                    .map(|m| Ustr::from(&m[1]))
+                    .collect();
+                let name = Regex::new(r#"^\s*("[^"]*"|[^\s/{]+)"#).unwrap();
+                return query(
+                    CompletionEnv::VersionPredecessor {
+                        feature: name.captures(&above[parent])?[1].into(),
+                        line_start,
+                        listed,
+                    },
+                    text.len() - list[last..].trim_start().len(),
+                );
+            }
+            if parent > 0 && "from".starts_with(rest) {
+                return query(CompletionEnv::VersionLine, current);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 //"smart" completion, find context around the cursor
 fn estimate_context(pos: &Position, draft: &Draft) -> Option<CompletionQuery> {
     match draft {
         Draft::JSON { source, tree, .. } => config::completion_query(source, tree, pos),
         Draft::UVL { source, tree, .. } => {
+            if let Some(query) = version_query(source, tree, pos) {
+                return Some(query);
+            }
             let (offset, edit_node) = position_to_node(source, tree, pos);
             if let (Some((path, path_node)), CompletionOffset::Continuous) =
                 (longest_path(edit_node, source), offset)
@@ -823,6 +1005,7 @@ enum CompletionKind {
     Keyword,
     Folder,
     File,
+    Version,
     DontCare,
 }
 impl From<Type> for CompletionKind {
@@ -913,8 +1096,23 @@ fn add_top_lvl_keywords(query: &str, top: &mut TopN<CompletionOpt>, w: f32) {
             "imports\n\t".into(),
             "constraints\n\t".into(),
             "include\n\t".into(),
+            "versions\n\t".into(),
         ],
     );
+}
+
+fn add_version(top: &mut TopN<CompletionOpt>, ctx: &CompletionQuery, name: Ustr) {
+    let version = format!("'{}'", name);
+    // the text is inserted as a snippet, where $ starts a placeholder
+    let snippet = version.replace('$', "\\$");
+    top.push(CompletionOpt::new(
+        CompletionKind::Version,
+        version.as_str().into(),
+        version.as_str().into(),
+        0,
+        TextOP::Put(snippet.into()),
+        ctx,
+    ));
 }
 
 fn add_group_keywords(query: &str, top: &mut TopN<CompletionOpt>, w: f32) {
@@ -964,7 +1162,12 @@ fn add_lang_lvl_type(query: &str, top: &mut TopN<CompletionOpt>, w: f32) {
 }
 
 fn add_lang_lvl_boolean(query: &str, top: &mut TopN<CompletionOpt>, w: f32) {
-    add_keywords(query, top, w, ["group-cardinality".into(), "*".into()]);
+    add_keywords(
+        query,
+        top,
+        w,
+        ["group-cardinality".into(), "versioning".into(), "*".into()],
+    );
 }
 
 fn add_logic_op(query: &str, top: &mut TopN<CompletionOpt>, w: f32) {
@@ -1422,6 +1625,107 @@ fn compute_completions_impl(
                 completion_symbol(&snapshot, origin, &ctx, &mut top, vec![Type::Real]);
             }
         }
+        CompletionEnv::VersionFeature => {
+            let doc = snapshot.file(origin);
+            let listed: Vec<Ustr> = doc
+                .versions()
+                .iter()
+                .filter_map(|v| doc.path(v.feature).first().copied())
+                .collect();
+            for name in doc.all_features().filter_map(|f| doc.name(f)).unique() {
+                if !listed.contains(&name) {
+                    top.push(CompletionOpt::new(
+                        CompletionKind::Feature,
+                        name,
+                        name.as_str().into(),
+                        0,
+                        TextOP::Put(name.as_str().into()),
+                        ctx,
+                    ));
+                }
+            }
+        }
+        CompletionEnv::VersionLine => add_keywords(&ctx.postfix, &mut top, 2.0, ["from ".into()]),
+        CompletionEnv::VersionPredecessor {
+            feature,
+            line_start,
+            listed,
+        } => {
+            let doc = snapshot.file(origin);
+            for i in doc.versions_of(*feature) {
+                let version = &doc.versions()[i];
+                if version.name.span.start < *line_start && !listed.contains(&version.name.name) {
+                    add_version(&mut top, ctx, version.name.name);
+                }
+            }
+        }
+        CompletionEnv::VersionRestriction {
+            feature,
+            operators,
+            after,
+        } => {
+            if *operators {
+                add_keywords(
+                    &ctx.postfix,
+                    &mut top,
+                    2.0,
+                    [">= ".into(), "> ".into(), "<= ".into(), "< ".into()],
+                );
+            }
+            let target = snapshot
+                .resolve(origin, feature)
+                .find(|s| matches!(s.sym, Symbol::Feature(..)));
+            if let Some(target) = target {
+                let doc = snapshot.file(target.file);
+                if let Some(name) = doc.name(target.sym) {
+                    let known = doc.versions_of(name);
+                    let begin = after.and_then(|after| {
+                        known
+                            .iter()
+                            .copied()
+                            .find(|&i| doc.versions()[i].name.name == after)
+                    });
+                    for i in known {
+                        let successor = begin.is_some_and(|b| doc.version_precedes(b, i));
+                        if after.is_none() || successor {
+                            add_version(&mut top, ctx, doc.versions()[i].name.name);
+                        }
+                    }
+                }
+            }
+        }
+        CompletionEnv::VersionConditional => {
+            let doc = snapshot.file(origin);
+            let mut names: Vec<CompactString> = doc
+                .versions()
+                .iter()
+                .map(|v| make_path(doc.path(v.feature).iter()))
+                .collect();
+            for import in doc.all_imports() {
+                let prefix = doc.import_prefix(import);
+                let root = snapshot
+                    .resolve(origin, prefix)
+                    .find(|s| matches!(s.sym, Symbol::Root));
+                if let Some(root) = root {
+                    let sub = snapshot.file(root.file);
+                    names.extend(
+                        sub.versions()
+                            .iter()
+                            .map(|v| make_path(prefix.iter().chain(sub.path(v.feature).iter()))),
+                    );
+                }
+            }
+            for name in names.into_iter().unique() {
+                top.push(CompletionOpt::new(
+                    CompletionKind::Feature,
+                    name.as_str().into(),
+                    name.clone(),
+                    0,
+                    TextOP::Put(name),
+                    ctx,
+                ));
+            }
+        }
         CompletionEnv::ConfigRootKey => add_keywords(
             &ctx.postfix,
             &mut top,
@@ -1482,6 +1786,7 @@ pub fn compute_completions(
                     CompletionKind::Namespace => CompletionItemKind::MODULE,
                     CompletionKind::File => CompletionItemKind::FILE,
                     CompletionKind::Folder => CompletionItemKind::FOLDER,
+                    CompletionKind::Version => CompletionItemKind::VALUE,
                     _ => CompletionItemKind::TEXT,
                 }),
                 insert_text_format: Some(InsertTextFormat::SNIPPET),
