@@ -614,22 +614,8 @@ pub fn estimate_types(
             lhs & rhs
         }
         "ERROR" => {
-            let mut cursor = node.walk();
-            cursor.goto_first_child();
-            loop {
-                if node.is_named() {
-                    estimate_types(
-                        node.child_by_field_name("arg").unwrap(),
-                        possible,
-                        source,
-                        ty_map,
-                        file,
-                        root,
-                    );
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
+            for child in node.named_children(&mut node.walk()) {
+                estimate_types(child, possible, source, ty_map, file, root);
             }
             possible
         }
@@ -658,5 +644,53 @@ pub fn estimate_types(
             }
         }
         _ => Type::String | Type::Real | Type::Bool,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_of_a_broken_constraint() {
+        let source = Rope::from_str("features\n\tA {x 3}\nconstraints\n\tA.x > 5 )\n");
+        let tree = crate::core::parse::parse(&source, None);
+        let document = crate::core::ast::AstDocument::new(
+            source.clone(),
+            tree.clone(),
+            tower_lsp::lsp_types::Url::parse("file:///test.uvl").unwrap(),
+            tokio::time::Instant::now(),
+        );
+        let file = document.id;
+        let files = [(file, std::sync::Arc::new(document))]
+            .into_iter()
+            .collect();
+        let configs = Default::default();
+        let mut err = crate::core::ErrorsAcc {
+            files: &files,
+            configs: &configs,
+            errors: Default::default(),
+        };
+        let root = RootGraph::new(
+            &files,
+            &configs,
+            1,
+            &Default::default(),
+            &mut err,
+            &mut Default::default(),
+        );
+        let mut stack = vec![tree.root_node()];
+        let error = loop {
+            let node = stack.pop().expect("expected an error node");
+            if node.is_error() {
+                break node;
+            }
+            stack.extend((0..node.child_count()).filter_map(|i| node.child(i)));
+        };
+        let mut ty_map = HashMap::new();
+        estimate_types(error, Type::Bool.into(), &source, &mut ty_map, file, &root);
+        let comparison = error.named_child(0).unwrap();
+        let attribute = comparison.child_by_field_name("lhs").unwrap();
+        assert_eq!(ty_map.get(&attribute.id()), Some(&Type::Real));
     }
 }
