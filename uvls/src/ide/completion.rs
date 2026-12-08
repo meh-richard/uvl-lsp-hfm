@@ -1810,6 +1810,230 @@ pub fn compute_completions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn query_at(marked: &str) -> Option<CompletionQuery> {
+        let cursor = marked.find('|').unwrap();
+        let source = marked.replacen('|', "", 1);
+        let line = source[..cursor].matches('\n').count() as u32;
+        let character = source[..cursor]
+            .rsplit('\n')
+            .next()
+            .unwrap()
+            .encode_utf16()
+            .count() as u32;
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(tree_sitter_uvl::language()).unwrap();
+        let tree = parser.parse(&source, None).unwrap();
+        version_query(
+            &Rope::from_str(&source),
+            &tree,
+            &Position { line, character },
+        )
+    }
+
+    fn version_env(marked: &str) -> Option<(CompletionEnv, String)> {
+        query_at(marked).map(|query| (query.env, query.postfix.to_string()))
+    }
+
+    /// columns of the text that a completion replaces
+    fn replaced(marked: &str) -> (u32, u32) {
+        let CompletionFormatter::UVL { postfix_range } = query_at(marked).unwrap().format else {
+            panic!("expected a UVL query");
+        };
+        (postfix_range.start.character, postfix_range.end.character)
+    }
+
+    const BLOCK: &str = "features\n\tA\n\tB\nversions\n\tA\n\t\t'1.0', '1.1'\n";
+
+    #[test]
+    fn versions_at_top_level() {
+        let mut top = TopN::new(10);
+        add_top_lvl_keywords("", &mut top, 1.0);
+        assert!(top
+            .into_sorted_vec()
+            .iter()
+            .any(|opt| opt.label.starts_with("versions")));
+    }
+
+    #[test]
+    fn version_feature_level() {
+        assert_eq!(
+            version_env(&format!("{BLOCK}\t|")),
+            Some((CompletionEnv::VersionFeature, "".into()))
+        );
+        assert_eq!(
+            version_env(&format!("{BLOCK}\tB|")),
+            Some((CompletionEnv::VersionFeature, "B".into()))
+        );
+    }
+
+    #[test]
+    fn version_first_line() {
+        assert_eq!(version_env("versions\n\tA\n\t\t|"), None);
+    }
+
+    #[test]
+    fn version_line_start() {
+        assert_eq!(
+            version_env(&format!("{BLOCK}\t\t|")),
+            Some((CompletionEnv::VersionLine, "".into()))
+        );
+        assert_eq!(
+            version_env(&format!("{BLOCK}\t\tfr|")),
+            Some((CompletionEnv::VersionLine, "fr".into()))
+        );
+    }
+
+    #[test]
+    fn version_predecessor() {
+        let env = |listed: &[&str]| CompletionEnv::VersionPredecessor {
+            feature: "A".into(),
+            line_start: BLOCK.len(),
+            listed: listed.iter().map(|&v| Ustr::from(v)).collect(),
+        };
+        assert_eq!(
+            version_env(&format!("{BLOCK}\t\tfrom |")),
+            Some((env(&[]), "".into()))
+        );
+        assert_eq!(
+            version_env(&format!("{BLOCK}\t\tfrom '1|")),
+            Some((env(&[]), "'1".into()))
+        );
+        assert_eq!(
+            version_env(&format!("{BLOCK}\t\tfrom '1.0', |")),
+            Some((env(&["1.0"]), "".into()))
+        );
+        assert_eq!(
+            version_env(&format!("{BLOCK}\t\tfrom 'a,b: c','1.0',  '1|")),
+            Some((env(&["a,b: c", "1.0"]), "'1".into()))
+        );
+        assert_eq!(
+            version_env(&format!("{BLOCK}\t\tfrom 'x:|")),
+            Some((env(&[]), "'x:".into()))
+        );
+        assert_eq!(version_env(&format!("{BLOCK}\t\tfrom '1.0': |")), None);
+    }
+
+    #[test]
+    fn comments_in_the_versions_block() {
+        for head in ["A // note", "A/* note */", "A"] {
+            let above = format!("versions\n\t{head}\n\t\t'1'\n// note\n");
+            assert_eq!(
+                version_env(&format!("{above}\t\tfrom |")),
+                Some((
+                    CompletionEnv::VersionPredecessor {
+                        feature: "A".into(),
+                        line_start: above.len(),
+                        listed: Vec::new(),
+                    },
+                    "".into()
+                ))
+            );
+        }
+        assert_eq!(version_env("versions\n\tA\n// note\n\t\t|"), None);
+    }
+
+    #[test]
+    fn version_restriction() {
+        let env = |operators, after: Option<&str>| CompletionEnv::VersionRestriction {
+            feature: vec!["A".into()],
+            operators,
+            after: after.map(Ustr::from),
+        };
+        assert_eq!(
+            version_env("constraints\n\tA [|"),
+            Some((env(true, None), "".into()))
+        );
+        assert_eq!(
+            version_env("constraints\n\tA ['|"),
+            Some((env(false, None), "'".into()))
+        );
+        assert_eq!(
+            version_env("constraints\n\tA [>= 'Kob|"),
+            Some((env(false, None), "'Kob".into()))
+        );
+        assert_eq!(
+            version_env("constraints\n\tA ['1.0' - |"),
+            Some((env(false, Some("1.0")), "".into()))
+        );
+        assert_eq!(
+            version_env("constraints\n\tA ['a-b]'-'|"),
+            Some((env(false, Some("a-b]")), "'".into()))
+        );
+        assert_eq!(
+            version_env("constraints\n\tB => A ['Kobuki [1|"),
+            Some((env(false, None), "'Kobuki [1".into()))
+        );
+    }
+
+    #[test]
+    fn unparsed_file_in_constraints() {
+        assert_eq!(
+            version_env("constraints\n\tA [>= '1.0'|"),
+            Some((
+                CompletionEnv::VersionRestriction {
+                    feature: vec!["A".into()],
+                    operators: false,
+                    after: None,
+                },
+                "'1.0'".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn unparsed_file_in_versions() {
+        let above = "versions\n\tA\n\t\t'1.0'\n\t\t(\n";
+        assert_eq!(
+            version_env(&format!("{above}\t\tfrom |")),
+            Some((
+                CompletionEnv::VersionPredecessor {
+                    feature: "A".into(),
+                    line_start: above.len(),
+                    listed: Vec::new(),
+                },
+                "".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn closing_quote_is_replaced() {
+        assert_eq!(replaced("constraints\n\tA ['|']"), (4, 6));
+        assert_eq!(replaced("constraints\n\tA ['1.|']"), (4, 8));
+        assert_eq!(replaced("constraints\n\tA [|'1.0']"), (4, 4));
+        assert_eq!(replaced("constraints\n\tA ['1.0'|]"), (4, 9));
+        assert_eq!(replaced(&format!("{BLOCK}\t\tfrom '|'")), (7, 9));
+    }
+
+    #[test]
+    fn version_conditional() {
+        assert_eq!(
+            version_env("constraints\n\tB => ?|"),
+            Some((CompletionEnv::VersionConditional, "".into()))
+        );
+        assert_eq!(
+            version_env("constraints\n\tB => ?s.A|"),
+            Some((CompletionEnv::VersionConditional, "s.A".into()))
+        );
+    }
+
+    #[test]
+    fn no_version_context_elsewhere() {
+        assert_eq!(version_env("features\n\tA cardinality [|"), None);
+        assert_eq!(version_env("constraints\n\tA => |"), None);
+        assert_eq!(version_env("constraints\n\tA.name == 'B [|"), None);
+        assert_eq!(version_env("features\n\tA {constraints [B => |"), None);
+    }
+    #[test]
+    fn versioning_level_is_offered() {
+        let mut top = TopN::new(10);
+        add_lang_lvl_boolean("", &mut top, 1.0);
+        assert!(top
+            .into_sorted_vec()
+            .iter()
+            .any(|opt| opt.label == "versioning"));
+    }
     #[test]
     fn test_top_n() {
         let mut top = TopN::new(10);
