@@ -132,7 +132,7 @@ impl Module {
     pub fn resolve_value(&self, src_sym: ModuleSymbol) -> ModuleSymbol {
         assert!(self.ok);
         match src_sym.sym {
-            Symbol::Feature(_) | Symbol::Attribute(_) => src_sym,
+            Symbol::Feature(_) | Symbol::Attribute(_) | Symbol::Version(_) => src_sym,
             Symbol::Reference(_) => {
                 let src_file = &self.files[&self.instance_files[src_sym.instance.0]];
                 let tgt = src_file.resolved[&src_sym.sym];
@@ -293,6 +293,15 @@ impl Module {
 
     pub fn file(&self, instance: InstanceID) -> &AstDocument {
         &self.files[&self.instance_files[instance.0]].content
+    }
+    pub fn versions_of(&self, feature: ModuleSymbol) -> Vec<usize> {
+        let file = self.file(feature.instance);
+        match (feature.sym, file.name(feature.sym)) {
+            (Symbol::Feature(_), Some(name)) if !file.under_cardinality(feature.sym) => {
+                file.versions_of(name)
+            }
+            _ => Vec::new(),
+        }
     }
     pub fn type_of(&self, sym: ModuleSymbol) -> Type {
         assert!(self.ok);

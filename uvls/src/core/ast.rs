@@ -13,6 +13,8 @@ use hashbrown::HashMap;
 use itertools::Itertools;
 use ropey::Rope;
 use semantic::FileID;
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::path::Component;
 use tokio::time::Instant;
@@ -75,6 +77,8 @@ struct Ast {
     references: Vec<Reference>,
     groups: Vec<Group>,
     dirs: Vec<Dir>,
+    versions: Vec<Version>,
+    version_entries: Vec<Symbol>,
     structure: TreeMap,
     //The index is stored as a typed radix tree
     index: HashMap<(Symbol, Ustr, SymbolKind), Symbol>,
@@ -285,6 +289,22 @@ impl AstDocument {
         }
         Symbol::Root
     }
+    pub fn under_cardinality(&self, mut sym: Symbol) -> bool {
+        loop {
+            if let Symbol::Feature(i) = sym {
+                if matches!(
+                    self.ast.features[i].cardinality,
+                    Some(Cardinality::Range(..))
+                ) {
+                    return true;
+                }
+            }
+            match self.parent(sym, false) {
+                Some(parent) => sym = parent,
+                None => return false,
+            }
+        }
+    }
     pub fn name(&self, sym: Symbol) -> Option<Ustr> {
         self.ast.name(sym)
     }
@@ -343,6 +363,52 @@ impl AstDocument {
     }
     pub fn constraints(&self) -> &[ConstraintDecl] {
         &self.ast.constraints
+    }
+    pub fn version_entries(&self) -> &[Symbol] {
+        &self.ast.version_entries
+    }
+    pub fn versions(&self) -> &[Version] {
+        &self.ast.versions
+    }
+    pub fn versions_of(&self, feature: Ustr) -> Vec<usize> {
+        (0..self.ast.versions.len())
+            .filter(|&i| self.path(self.ast.versions[i].feature) == [feature])
+            .collect()
+    }
+    pub fn newest_first(&self, mut versions: Vec<usize>) -> Vec<usize> {
+        let all = self.versions();
+        let mut ancestors: Vec<BTreeSet<usize>> = Vec::with_capacity(all.len());
+        for version in all {
+            let mut found = BTreeSet::new();
+            for &pred in &version.preds {
+                found.insert(pred);
+                found.extend(&ancestors[pred]);
+            }
+            ancestors.push(found);
+        }
+        let mut to_end = vec![0; all.len()];
+        let mut successor: Vec<Option<usize>> = vec![None; all.len()];
+        for i in (0..all.len()).rev() {
+            to_end[i] = successor[i].map_or(0, |distance| distance + 1);
+            for &pred in &all[i].preds {
+                successor[pred] = Some(successor[pred].map_or(to_end[i], |d| d.min(to_end[i])));
+            }
+        }
+        versions.sort_by_key(|&v| (to_end[v], Reverse(ancestors[v].len()), Reverse(v)));
+        versions
+    }
+    pub fn version_precedes(&self, a: usize, b: usize) -> bool {
+        // predecessors are declared first, so they have smaller indices
+        let mut reached = vec![false; b + 1];
+        reached[b] = true;
+        for i in (a + 1..=b).rev() {
+            if reached[i] {
+                for &pred in &self.ast.versions[i].preds {
+                    reached[pred] = true;
+                }
+            }
+        }
+        a < b && reached[a]
     }
 
     pub fn imports(&self) -> &[Import] {
@@ -548,6 +614,7 @@ impl AstDocument {
             },
             Symbol::Import(..) => Some(Type::Namespace),
             Symbol::Dir(..) => Some(Type::Namespace),
+            Symbol::Version(..) => Some(Type::Bool),
             _ => None,
         }
     }

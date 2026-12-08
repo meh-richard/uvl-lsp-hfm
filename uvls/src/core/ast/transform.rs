@@ -324,7 +324,7 @@ fn opt_arithmetic_minor(state: &mut VisitorState) -> Option<LanguageLevelArithme
         "*" => Some(LanguageLevelArithmetic::Any),
         "feature-cardinality" => Some(LanguageLevelArithmetic::FeatureCardinality),
         "aggregate-function" => Some(LanguageLevelArithmetic::Aggregate),
-        "group-cardinality" | "string-constraints" | "numeric-constraints" => {
+        "group-cardinality" | "string-constraints" | "numeric-constraints" | "versioning" => {
             state.push_error(30, "not allowed under Arithmetic");
             None
         }
@@ -338,6 +338,7 @@ fn opt_boolean_minor(state: &mut VisitorState) -> Option<LanguageLevelBoolean> {
     match state.kind() {
         "*" => Some(LanguageLevelBoolean::Any),
         "group-cardinality" => Some(LanguageLevelBoolean::GroupCardinality),
+        "versioning" => Some(LanguageLevelBoolean::Versioning),
         "feature-cardinality"
         | "aggregate-function"
         | "string-constraints"
@@ -356,7 +357,7 @@ fn opt_type_minor(state: &mut VisitorState) -> Option<LanguageLevelType> {
         "*" => Some(LanguageLevelType::Any),
         "numeric-constraints" => Some(LanguageLevelType::NumericConstraints),
         "string-constraints" => Some(LanguageLevelType::StringConstraints),
-        "feature-cardinality" | "aggregate-function" | "group-cardinality" => {
+        "feature-cardinality" | "aggregate-function" | "group-cardinality" | "versioning" => {
             state.push_error(30, "not allowed under Type");
             None
         }
@@ -877,6 +878,172 @@ fn opt_equation(node: Node) -> Option<EquationOP> {
     }
 }
 
+/// A version is written as a string, its name is the text between the quotes
+fn version_name(state: &mut VisitorState, node: Node) -> Option<SymbolSpan> {
+    let version = parse_version(node, state)?;
+    if version.name.is_empty() {
+        state.push_error_node(node, 30, "a version must not be empty");
+        return None;
+    }
+    Some(version)
+}
+
+fn opt_version_restriction(state: &mut VisitorState, node: Node) -> Option<VersionRestriction> {
+    let mut version = |field: &str| {
+        node.child_by_field_name(field)
+            .and_then(|version| version_name(state, version))
+    };
+    Some(match node.child_by_field_name("op").map(|op| op.kind()) {
+        Some(">") => VersionRestriction::Greater(version("version")?),
+        Some(">=") => VersionRestriction::GreaterEq(version("version")?),
+        Some("<") => VersionRestriction::Less(version("version")?),
+        Some("<=") => VersionRestriction::LessEq(version("version")?),
+        Some("-") => VersionRestriction::Range(version("begin")?, version("end")?),
+        _ => VersionRestriction::Exact(version("version")?),
+    })
+}
+
+/// A line below a feature in the versions block, returns its version_line node
+fn opt_version_line<'a>(state: &mut VisitorState<'a>) -> Option<Node<'a>> {
+    state.goto_field("header");
+    let line = if state.kind() == "version_line" {
+        Some(state.node())
+    } else {
+        state.push_error(40, "expected versions in single quotes, like '1.0'");
+        None
+    };
+    while state.goto_next_sibling() {
+        check_simple_blk(state, "version lines");
+    }
+    line
+}
+
+/// A block below versions: a feature and its version lines
+fn visit_version_feature(state: &mut VisitorState, seen: &mut Vec<Vec<ustr::Ustr>>) {
+    state.goto_field("header");
+    let header = state.node();
+    let path = match state.kind() {
+        "name" => opt_path(state),
+        "ref" => visit_children(state, |state| {
+            state.goto_field("path");
+            let path = opt_path(state);
+            if state.goto_field("alias") {
+                state.push_error(30, "alias not allowed here");
+            }
+            path
+        }),
+        _ => {
+            state.push_error(40, "expected a feature");
+            None
+        }
+    };
+    let Some(path) = path else {
+        return;
+    };
+    if seen.contains(&path.names) {
+        state.push_error_node(header, 30, "versions of this feature are already defined");
+    }
+    seen.push(path.names.clone());
+    let feature = state.add_ref_direct(path);
+    state.ast.version_entries.push(feature);
+    let mut lines = Vec::new();
+    let mut empty = true;
+    while state.goto_next_sibling() {
+        check_no_extra_blk(state, "features in the versions block");
+        if state.kind() == "blk" {
+            empty = false;
+            lines.extend(visit_children(state, opt_version_line));
+        }
+    }
+    if empty {
+        state.push_error_node(header, 30, "expected a list of versions");
+        return;
+    }
+    let first = state.ast.versions.len();
+    for (i, line) in lines.into_iter().enumerate() {
+        let mut cursor = line.walk();
+        let from: Vec<Node> = line.children_by_field_name("from", &mut cursor).collect();
+        let mut preds = Vec::new();
+        let mut from_spans = Vec::new();
+        match (i, from.first()) {
+            (0, Some(&from)) => {
+                state.push_error_node(from, 30, "the first line has no predecessor")
+            }
+            (0, None) => {}
+            (_, None) => state.push_error_node(
+                line,
+                30,
+                "expected from, only the first line starts without",
+            ),
+            (_, Some(_)) => {
+                for node in from {
+                    let Some(name) = version_name(state, node) else {
+                        continue;
+                    };
+                    let known = state.ast.versions[first..]
+                        .iter()
+                        .position(|version| version.name.name == name.name)
+                        .map(|k| k + first);
+                    match known {
+                        None => {
+                            state.push_error_node(node, 30, "unknown version, declare it above")
+                        }
+                        Some(pred) if preds.contains(&pred) => state.push_error_node(
+                            node,
+                            30,
+                            format!("duplicate predecessor {}", name.name),
+                        ),
+                        Some(pred) => {
+                            preds.push(pred);
+                            from_spans.push((pred, node.byte_range()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut cursor = line.walk();
+        let versions: Vec<Node> = line
+            .children_by_field_name("version", &mut cursor)
+            .collect();
+        for version in versions {
+            let Some(name) = version_name(state, version) else {
+                continue;
+            };
+            if state.ast.versions[first..]
+                .iter()
+                .any(|known| known.name.name == name.name)
+            {
+                state.push_error_node(version, 30, format!("duplicate version {}", name.name));
+                continue;
+            }
+            state.ast.versions.push(Version {
+                feature,
+                name,
+                preds,
+                from: std::mem::take(&mut from_spans),
+            });
+            preds = vec![state.ast.versions.len() - 1];
+        }
+    }
+}
+
+fn visit_versions(state: &mut VisitorState) {
+    check_langlvls(
+        state,
+        LanguageLevel::Boolean(vec![LanguageLevelBoolean::Versioning]),
+    );
+    let mut seen = Vec::new();
+    loop {
+        check_no_extra_blk(state, "versions");
+        if state.kind() == "blk" {
+            visit_children(state, |state| visit_version_feature(state, &mut seen));
+        }
+        if !state.goto_next_sibling() {
+            break;
+        }
+    }
+}
+
 fn opt_constraint(state: &mut VisitorState) -> Option<ConstraintDecl> {
     let span = state.node().byte_range();
     state.goto_named();
@@ -886,6 +1053,26 @@ fn opt_constraint(state: &mut VisitorState) -> Option<ConstraintDecl> {
             Some(Constraint::Ref(state.add_ref_direct(path)))
         }
         "bool" => Some(Constraint::Constant(visit_children(state, opt_bool))),
+        "versioned_ref" => {
+            let node = state.node();
+            if node.has_error() {
+                return None;
+            }
+            check_langlvls(
+                state,
+                LanguageLevel::Boolean(vec![LanguageLevelBoolean::Versioning]),
+            );
+            let path = visit_children(state, |state| {
+                state.goto_field("path");
+                opt_path(state)
+            })?;
+            let restriction = opt_version_restriction(state, node)?;
+            Some(Constraint::Version {
+                feature: state.add_ref_direct(path),
+                restriction,
+                conditional: node.child_by_field_name("condition").is_some(),
+            })
+        }
         "unary_expr" => {
             let op = state.child_by_name("op").unwrap().kind();
             visit_children(state, |state| {
@@ -1319,13 +1506,14 @@ fn visit_top_lvl(state: &mut VisitorState) {
                 "include" => visit_children(state, visit_include),
                 "imports" => visit_children(state, visit_import),
                 "features" => visit_children(state, visit_features),
+                "versions" => visit_children(state, visit_versions),
                 "constraints" => visit_children(state, visit_constraints),
                 "incomplete_namespace" => {
                     state.push_error_blk(60, "incomplete namespace");
                     top_level_order.pop();
                 }
                 _ => {
-                    state.push_error_blk_with_quickfix(60,"only namspaces, imports, includes, features and constraints are allowed here", ErrorType::AddIndentation);
+                    state.push_error_blk_with_quickfix(60,"only namspaces, imports, includes, features, versions and constraints are allowed here", ErrorType::AddIndentation);
                     visit_children(state, visit_features);
                     top_level_order.pop();
                 }
@@ -1335,7 +1523,14 @@ fn visit_top_lvl(state: &mut VisitorState) {
             break;
         }
     }
-    let fixed_order = ["namespace", "include", "imports", "features", "constraints"];
+    let fixed_order = [
+        "namespace",
+        "include",
+        "imports",
+        "features",
+        "versions",
+        "constraints",
+    ];
     for i in 1..top_level_order.iter().len() {
         let k = fixed_order
             .iter()

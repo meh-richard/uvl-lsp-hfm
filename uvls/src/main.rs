@@ -574,7 +574,9 @@ impl LanguageServer for Backend {
                                         let mut assertion: Vec<Expr> = vec![];
                                         values_parsed.into_iter().for_each(|(sym, config)| {
                                             match config {
-                                                ConfigValue::Bool(bool) => {
+                                                ConfigValue::Bool(bool)
+                                                    if !matches!(sym.sym, Symbol::Version(..)) =>
+                                                {
                                                     assertion.push(Expr::Equal(vec![
                                                         Expr::Var(
                                                             smt_module

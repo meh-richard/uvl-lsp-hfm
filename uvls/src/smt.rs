@@ -19,6 +19,7 @@ use crate::{
 };
 use futures::future::join_all;
 use hashbrown::{HashMap, HashSet};
+use indexmap::IndexSet;
 
 use lazy_static::lazy_static;
 use log::info;
@@ -296,6 +297,112 @@ async fn find_fixed(
     Ok(state)
 }
 
+fn features_from_root(module: &Module) -> Vec<ModuleSymbol> {
+    let mut found = Vec::new();
+    let mut stack = vec![(0, InstanceID(0).sym(Symbol::Root))];
+    while let Some((depth, node)) = stack.pop() {
+        let mut next = Vec::new();
+        for child in module.file(node.instance).direct_children(node.sym) {
+            let child = node.instance.sym(child);
+            match child.sym {
+                Symbol::Group(..) => next.push((depth, child)),
+                Symbol::Feature(..) => {
+                    found.push((depth, child));
+                    next.push((depth + 1, child));
+                }
+                Symbol::Reference(..) => {
+                    let target = module.resolve_value(child);
+                    if matches!(target.sym, Symbol::Feature(..)) {
+                        found.push((depth, target));
+                        next.push((depth + 1, target));
+                        next.push((depth + 1, child));
+                    }
+                }
+                _ => {}
+            }
+        }
+        stack.extend(next.into_iter().rev());
+    }
+    found.sort_by_key(|&(depth, _)| depth);
+    let mut features: IndexSet<ModuleSymbol> = found.into_iter().map(|(_, f)| f).collect();
+    for (m, file) in module.instances() {
+        features.extend(file.all_features().map(|f| m.sym(f)));
+    }
+    features.into_iter().collect()
+}
+
+async fn try_assert(solver: &mut SmtSolver, assertion: &str) -> Result<bool> {
+    solver.push(format!("(push 1)(assert {assertion})")).await?;
+    if solver.check_sat().await? {
+        return Ok(true);
+    }
+    solver.push("(pop 1)".into()).await?;
+    Ok(false)
+}
+
+async fn is_possible(solver: &mut SmtSolver, assertion: &str) -> Result<bool> {
+    let possible = try_assert(solver, assertion).await?;
+    if possible {
+        solver.push("(pop 1)".into()).await?;
+    }
+    Ok(possible)
+}
+
+async fn select_newest(
+    solver: &mut SmtSolver,
+    base_module: &Module,
+    module: &SMTModule,
+    feature: ModuleSymbol,
+) -> Result<()> {
+    let selected = module.pseudo_bool(feature, base_module);
+    try_assert(solver, &selected).await?;
+    let file = base_module.file(feature.instance);
+    for i in file.newest_first(base_module.versions_of(feature)) {
+        let version = module.var(feature.instance.sym(Symbol::Version(i)));
+        if try_assert(solver, &format!("v{version}")).await? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn select_automatically(
+    solver: &mut SmtSolver,
+    base_module: &Module,
+    module: &SMTModule,
+) -> Result<()> {
+    let features = features_from_root(base_module);
+    let unselected = |feature| format!("(not {})", module.pseudo_bool(feature, base_module));
+    let mut decided = HashSet::new();
+    loop {
+        let mut changed = false;
+        for &feature in &features {
+            if !decided.contains(&feature) && !is_possible(solver, &unselected(feature)).await? {
+                select_newest(solver, base_module, module, feature).await?;
+                decided.insert(feature);
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+        let mut needed = false;
+        for &feature in features.iter().rev() {
+            if decided.contains(&feature) {
+                continue;
+            }
+            if !try_assert(solver, &unselected(feature)).await? {
+                needed = true;
+                break;
+            }
+            decided.insert(feature);
+        }
+        if !needed {
+            return Ok(());
+        }
+    }
+}
+
 /// Creator for SMTModel
 async fn create_model(
     base_module: &Module,
@@ -304,11 +411,16 @@ async fn create_model(
     source: String,
     fixed: bool,
     value: bool,
+    automatic: bool,
 ) -> Result<SMTModel> {
     let time = Instant::now();
     let mut solver = SmtSolver::new(source, &cancel).await?;
     info!("create model: {:?}", time.elapsed());
     if solver.check_sat().await? {
+        if automatic {
+            select_automatically(&mut solver, base_module, &module).await?;
+            solver.check_sat().await?;
+        }
         let values = if value | fixed {
             let query = module
                 .variables
@@ -348,6 +460,33 @@ async fn create_model(
     }
 }
 
+fn dead_versions(
+    module: &Module,
+    fixed: &HashMap<ModuleSymbol, SMTValueState>,
+) -> Vec<(FileID, usize)> {
+    let mut alive_features = HashSet::new();
+    let mut versions: HashMap<(FileID, usize), (Symbol, bool)> = HashMap::new();
+    for (m, file) in module.instances() {
+        let alive = |sym| !matches!(fixed.get(&m.sym(sym)), Some(SMTValueState::Off));
+        for feature in file.all_features() {
+            if alive(feature) {
+                alive_features.insert((file.id, feature));
+            }
+            for i in module.versions_of(m.sym(feature)) {
+                versions.entry((file.id, i)).or_insert((feature, false)).1 |=
+                    alive(Symbol::Version(i));
+            }
+        }
+    }
+    versions
+        .into_iter()
+        .filter(|((file, _), (feature, alive))| {
+            !alive && alive_features.contains(&(*file, *feature))
+        })
+        .map(|(version, _)| version)
+        .collect()
+}
+
 /// This function checks the SAT Level of a FileID
 async fn check_base_sat(
     root: &RootGraph,
@@ -372,6 +511,7 @@ async fn check_base_sat(
                 smt_module,
                 source,
                 true,
+                false,
                 false,
             )
             .await;
@@ -424,6 +564,9 @@ async fn check_base_sat(
                         }
                         _ => false,
                     })
+                }
+                for (file, version) in dead_versions(&module, &fixed) {
+                    e.sym_info(Symbol::Version(version), file, 10, "dead version");
                 }
             }
             Ok((SMTModel::UNSAT { reasons }, module)) => {
@@ -503,6 +646,7 @@ async fn check_config(
                 source,
                 !k.is_config(),
                 is_active,
+                false,
             )
             .await;
             if let Ok(model) = model.as_ref() {
@@ -606,7 +750,7 @@ pub async fn web_view_handler(
         if module.ok && config_ok {
             let smt_module = uvl2smt(&module, &module.values);
             let source = smt_module.to_source(&module);
-            let res = create_model(&module, cancel, smt_module, source, false, true).await;
+            let res = create_model(&module, cancel, smt_module, source, false, true, true).await;
             match res {
                 Ok(model) => {
                     inlay_state

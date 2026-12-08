@@ -103,6 +103,16 @@ pub fn parse_name<S: SymbolSlice>(node: Node, source: &S) -> Option<SymbolSpan> 
     }
 }
 
+pub fn parse_version<S: SymbolSlice>(node: Node, source: &S) -> Option<SymbolSpan> {
+    if node.kind() != "string" || node.is_missing() || node.has_error() {
+        return None;
+    }
+    Some(SymbolSpan {
+        name: Ustr::from(source.slice(node).trim_matches('\'')),
+        span: node.byte_range(),
+    })
+}
+
 pub fn parse_path<S: SymbolSlice>(node: Node, source: &S) -> Option<Path> {
     if let Some(name) = parse_name(node, source) {
         Some(Path {

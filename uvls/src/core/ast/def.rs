@@ -92,6 +92,7 @@ pub enum LanguageLevelArithmetic {
 pub enum LanguageLevelBoolean {
     Any,
     GroupCardinality,
+    Versioning,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum LanguageLevelType {
@@ -224,7 +225,44 @@ pub enum EquationOP {
 }
 
 #[derive(Clone, Debug)]
+pub struct Version {
+    pub feature: Symbol,
+    pub name: SymbolSpan,
+    pub preds: Vec<usize>,
+    /// the predecessors written after from, each with its span
+    pub from: Vec<(usize, Span)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum VersionRestriction {
+    Exact(SymbolSpan),
+    Greater(SymbolSpan),
+    GreaterEq(SymbolSpan),
+    Less(SymbolSpan),
+    LessEq(SymbolSpan),
+    Range(SymbolSpan, SymbolSpan),
+}
+
+impl VersionRestriction {
+    pub fn versions(&self) -> Vec<&SymbolSpan> {
+        match self {
+            Self::Exact(v)
+            | Self::Greater(v)
+            | Self::GreaterEq(v)
+            | Self::Less(v)
+            | Self::LessEq(v) => vec![v],
+            Self::Range(begin, end) => vec![begin, end],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum Constraint {
+    Version {
+        feature: Symbol,
+        restriction: VersionRestriction,
+        conditional: bool,
+    },
     Constant(bool),
     Equation {
         op: EquationOP,
@@ -244,6 +282,32 @@ pub enum Constraint {
 pub struct ConstraintDecl {
     pub content: Constraint,
     pub span: Span,
+}
+
+impl ConstraintDecl {
+    pub fn version_restrictions(&self) -> Vec<(Symbol, &VersionRestriction)> {
+        let mut found = Vec::new();
+        let mut stack = vec![self];
+        while let Some(constraint) = stack.pop() {
+            match &constraint.content {
+                Constraint::Version {
+                    feature,
+                    restriction,
+                    ..
+                } => found.push((*feature, restriction)),
+                Constraint::Logic { lhs, rhs, .. } => {
+                    stack.push(lhs);
+                    stack.push(rhs);
+                }
+                Constraint::Not(lhs) => stack.push(lhs),
+                _ => {}
+            }
+        }
+        found
+    }
+    pub fn has_version(&self) -> bool {
+        !self.version_restrictions().is_empty()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -285,6 +349,7 @@ pub enum Symbol {
     Import(usize),
     LangLvl(usize),
     Dir(usize),
+    Version(usize),
     Root,
 }
 impl Symbol {
@@ -297,6 +362,7 @@ impl Symbol {
             | Self::Group(id)
             | Self::LangLvl(id)
             | Self::Dir(id)
+            | Self::Version(id)
             | Self::Import(id) => *id,
             _ => panic!(),
         }
