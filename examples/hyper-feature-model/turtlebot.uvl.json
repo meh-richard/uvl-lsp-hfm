@@ -1,0 +1,16 @@
+{
+  "file": "turtlebot.uvl",
+  "config": {
+    "TurtleBot": "2.0",
+    "Engine": "Kobuki 1.0",
+    "Movement": "1.2",
+    "Keyboard": false,
+    "Gamepad": "2.0",
+    "Autonomous": false,
+    "Webservice": "1.1",
+    "Detection": false,
+    "Bump": false,
+    "Infrared": false,
+    "Ultrasound": false
+  }
+}
