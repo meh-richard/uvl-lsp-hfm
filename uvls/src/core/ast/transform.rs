@@ -1595,3 +1595,320 @@ pub fn visit_root(source: Rope, tree: Tree, uri: Url, timestamp: Instant) -> Ast
         errors,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(source: &str) -> AstDocument {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(tree_sitter_uvl::language()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        visit_root(
+            Rope::from_str(source),
+            tree,
+            Url::parse("file:///test.uvl").unwrap(),
+            Instant::now(),
+        )
+    }
+
+    fn errors(source: &str) -> Vec<(u32, String)> {
+        let mut errors: Vec<(u32, String)> = parse(source)
+            .errors
+            .iter()
+            .map(|e| (e.location.start.line, e.msg.clone()))
+            .collect();
+        errors.sort();
+        errors
+    }
+
+    fn versions(doc: &AstDocument) -> Vec<(String, Vec<String>)> {
+        doc.versions()
+            .iter()
+            .map(|v| {
+                (
+                    v.name.name.to_string(),
+                    v.preds
+                        .iter()
+                        .map(|&p| doc.versions()[p].name.name.to_string())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn after(name: &str, preds: &[&str]) -> (String, Vec<String>) {
+        (
+            name.to_string(),
+            preds.iter().map(|p| p.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn development_lines() {
+        let doc = parse(
+            "features\n\tTurtleBot\n\t\tmandatory\n\t\t\tEngine\nversions\n\tTurtleBot\n\t\t'1.0', '1.1'\n\t\tfrom '1.0': '2.0', '2.1'\n\tEngine\n\t\t'1.0', '1.1', 'Create 1.2'\n\t\tfrom '1.1': 'Kobuki 1.0'\n",
+        );
+        assert!(doc.errors.is_empty(), "{:?}", doc.errors);
+        assert_eq!(
+            versions(&doc),
+            vec![
+                after("1.0", &[]),
+                after("1.1", &["1.0"]),
+                after("2.0", &["1.0"]),
+                after("2.1", &["2.0"]),
+                after("1.0", &[]),
+                after("1.1", &["1.0"]),
+                after("Create 1.2", &["1.1"]),
+                after("Kobuki 1.0", &["1.1"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn several_predecessors() {
+        let doc = parse(
+            "versions\n\tEngine\n\t\t'1.0', '1.1'\n\t\tfrom '1.0': 'Create 1.2'\n\t\tfrom '1.1': 'Kobuki 1.0'\n\t\tfrom 'Create 1.2', 'Kobuki 1.0': '2.0', '2.1'\n",
+        );
+        assert!(doc.errors.is_empty(), "{:?}", doc.errors);
+        assert_eq!(
+            versions(&doc),
+            vec![
+                after("1.0", &[]),
+                after("1.1", &["1.0"]),
+                after("Create 1.2", &["1.0"]),
+                after("Kobuki 1.0", &["1.1"]),
+                after("2.0", &["Create 1.2", "Kobuki 1.0"]),
+                after("2.1", &["2.0"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn line_errors() {
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0'\n\t\t'2.0'\n"),
+            vec![(
+                3,
+                "expected from, only the first line starts without".into()
+            )]
+        );
+        assert_eq!(
+            errors("versions\n\tA\n\t\tfrom '1.0': '2.0'\n"),
+            vec![(2, "the first line has no predecessor".into())]
+        );
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0'\n\t\tfrom '2.0': '3.0'\n\t\tfrom '1.0': '2.0'\n"),
+            vec![(3, "unknown version, declare it above".into())]
+        );
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0'\n\t\tfrom '1.0', '2.0': '3.0'\n"),
+            vec![(3, "unknown version, declare it above".into())]
+        );
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0'\n\t\tfrom '1.0', '1.0': '2.0'\n"),
+            vec![(3, "duplicate predecessor 1.0".into())]
+        );
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0', '1.1'\n\t\tfrom '1.0': '1.1'\n"),
+            vec![(3, "duplicate version 1.1".into())]
+        );
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0', ''\nconstraints\n\tA ['']\n"),
+            vec![
+                (2, "a version must not be empty".into()),
+                (4, "a version must not be empty".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn feature_errors() {
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0'\n\tA\n\t\t'2.0'\n"),
+            vec![(3, "versions of this feature are already defined".into())]
+        );
+        assert_eq!(
+            errors("versions\n\tA\n\tB\n\t\t'1.0'\n"),
+            vec![(1, "expected a list of versions".into())]
+        );
+    }
+
+    #[test]
+    fn misplaced_lines() {
+        let expected = "expected versions in single quotes, like '1.0'";
+        assert_eq!(
+            errors("versions\n\tA\n\t\tMars\n\t\t1.0\n\t\t\"1.0\"\n\t\t'1.0'\n"),
+            vec![
+                (2, expected.into()),
+                (3, expected.into()),
+                (4, expected.into())
+            ]
+        );
+        assert_eq!(
+            errors("versions\n\t'1.0'\n"),
+            vec![(1, "expected a feature".into())]
+        );
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0'\n\t\t\t'2.0'\n"),
+            vec![(3, "version lines may not have a any children".into())]
+        );
+        assert_eq!(
+            errors("versions\n\tA {abstract}\n\t\t'1.0'\n"),
+            vec![(
+                1,
+                "features in the versions block may not have a any attributes".into()
+            )]
+        );
+        assert_eq!(
+            errors("features\n\tA\n\t\t'1.0'\n"),
+            vec![(2, "expected a feature or group declaration".into())]
+        );
+        assert_eq!(
+            errors("constraints\n\tfrom '1.0': '2.0'\n"),
+            vec![(1, "expected a constraint".into())]
+        );
+    }
+
+    #[test]
+    fn every_entry_is_looked_up() {
+        let doc = parse("versions\n\tA\n\t\t''\n\tB\n");
+        let entries: Vec<&str> = doc
+            .version_entries()
+            .iter()
+            .map(|&feature| doc.path(feature)[0].as_str())
+            .collect();
+        assert_eq!(entries, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn section_order() {
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0'\nfeatures\n\tA\n"),
+            vec![(
+                3,
+                "versions section comes before the features section".into()
+            )]
+        );
+        assert_eq!(
+            errors("versions\n\tA\n\t\t'1.0'\nversions\n\tB\n\t\t'1.0'\n"),
+            vec![(3, "duplicate versions section".into())]
+        );
+    }
+
+    #[test]
+    fn restrictions() {
+        let doc = parse("constraints\n\tA [>= '1.0'] => ?s.B ['1.0' - 'Kobuki 1.0']\n");
+        assert!(doc.errors.is_empty(), "{:?}", doc.errors);
+        let Constraint::Logic { lhs, rhs, .. } = &doc.constraints()[0].content else {
+            panic!("expected an implication");
+        };
+        match (&lhs.content, &rhs.content) {
+            (
+                Constraint::Version {
+                    restriction: VersionRestriction::GreaterEq(v),
+                    conditional: false,
+                    ..
+                },
+                Constraint::Version {
+                    feature,
+                    restriction: VersionRestriction::Range(begin, end),
+                    conditional: true,
+                },
+            ) => {
+                assert_eq!(v.name.as_str(), "1.0");
+                assert_eq!(begin.name.as_str(), "1.0");
+                assert_eq!(end.name.as_str(), "Kobuki 1.0");
+                assert_eq!(
+                    doc.path(*feature).to_vec(),
+                    vec![ustr::Ustr::from("s"), ustr::Ustr::from("B")]
+                );
+            }
+            other => panic!("unexpected constraints {:?}", other),
+        }
+        assert!(doc.constraints()[0].has_version());
+    }
+
+    #[test]
+    fn version_order() {
+        let doc = parse(
+            "versions\n\tTurtleBot\n\t\t'1.0', '1.1'\n\t\tfrom '1.0': '2.0', '2.1'\n\tEngine\n\t\t'1.0', '1.1', 'Create 1.2'\n\t\tfrom '1.1': 'Kobuki 1.0'\n\t\tfrom 'Create 1.2', 'Kobuki 1.0': '2.0'\n",
+        );
+        let index = |feature: &str, name: &str| {
+            doc.versions_of(feature.into())
+                .into_iter()
+                .find(|&i| doc.versions()[i].name.name.as_str() == name)
+                .unwrap()
+        };
+        assert_eq!(doc.versions_of("TurtleBot".into()).len(), 4);
+        assert_eq!(doc.versions_of("Engine".into()).len(), 5);
+        assert!(doc.versions_of("Movement".into()).is_empty());
+        assert!(doc.version_precedes(index("TurtleBot", "1.0"), index("TurtleBot", "2.1")));
+        assert!(!doc.version_precedes(index("TurtleBot", "2.0"), index("TurtleBot", "2.0")));
+        assert!(!doc.version_precedes(index("TurtleBot", "1.1"), index("TurtleBot", "2.1")));
+        assert!(!doc.version_precedes(index("TurtleBot", "2.1"), index("TurtleBot", "1.0")));
+        assert!(!doc.version_precedes(index("Engine", "Create 1.2"), index("Engine", "Kobuki 1.0")));
+        for ancestor in ["1.0", "1.1", "Create 1.2", "Kobuki 1.0"] {
+            assert!(doc.version_precedes(index("Engine", ancestor), index("Engine", "2.0")));
+        }
+    }
+
+    #[test]
+    fn language_level() {
+        let body = "versions\n\tA\n\t\t'1.0'\nconstraints\n\tA ['1.0']\n";
+        assert!(errors(body).is_empty());
+        assert!(errors(&format!("include\n\tBoolean.versioning\n{body}")).is_empty());
+        assert!(errors(&format!("include\n\tBoolean.*\n{body}")).is_empty());
+        let missing =
+            "Operation does not correspond includes. Please include Boolean([Versioning])";
+        assert_eq!(
+            errors(&format!("include\n\tBoolean.group-cardinality\n{body}")),
+            vec![(2, missing.into()), (6, missing.into())]
+        );
+        assert_eq!(
+            errors("include\n\tArithmetic.versioning\n"),
+            vec![(1, "not allowed under Arithmetic".into())]
+        );
+    }
+
+    #[test]
+    fn predecessor_spans() {
+        let source =
+            "versions\n\tA\n\t\t'1.0', '1.1'\n\t\tfrom '1.0': '2.0', '2.1'\n\t\tfrom '1.1', '2.1': '3.0'\n";
+        let doc = parse(source);
+        let from: Vec<Vec<(&str, &str)>> = doc
+            .versions()
+            .iter()
+            .map(|v| {
+                v.from
+                    .iter()
+                    .map(|(pred, span)| {
+                        (
+                            doc.versions()[*pred].name.name.as_str(),
+                            &source[span.clone()],
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            from,
+            vec![
+                vec![],
+                vec![],
+                vec![("1.0", "'1.0'")],
+                vec![],
+                vec![("1.1", "'1.1'"), ("2.1", "'2.1'")],
+            ]
+        );
+    }
+
+    #[test]
+    fn incomplete_lines_are_skipped() {
+        let doc = parse("versions\n\tA\n\t\t'1', '2'\n\t\tfrom '1':\n\tB\n\t\t'1.0'\n");
+        assert_eq!(
+            versions(&doc),
+            vec![after("1", &[]), after("2", &["1"]), after("1.0", &[])]
+        );
+    }
+}
