@@ -192,7 +192,10 @@ impl LanguageServer for Backend {
                 ),
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 references_provider: Some(OneOf::Left(true)),
-                rename_provider: Some(OneOf::Left(true)),
+                rename_provider: Some(OneOf::Right(RenameOptions {
+                    prepare_provider: Some(true),
+                    work_done_progress_options: Default::default(),
+                })),
                 code_lens_provider: Some(CodeLensOptions {
                     resolve_provider: Some(true),
                 }),
@@ -315,10 +318,37 @@ impl LanguageServer for Backend {
             return Ok(None);
         }
     }
+    async fn prepare_rename(
+        &self,
+        params: TextDocumentPositionParams,
+    ) -> Result<Option<PrepareRenameResponse>> {
+        let uri = &params.text_document.uri;
+        if let Some((draft, root)) = self.snapshot(uri, true).await? {
+            if let Some(version) =
+                ide::location::prepare_rename_version(&root, &draft, uri, &params.position)
+            {
+                return Ok(Some(version));
+            }
+        }
+        Ok(Some(PrepareRenameResponse::DefaultBehavior {
+            default_behavior: true,
+        }))
+    }
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
         info!("[RENAME] params: {:?}", params);
         let uri = &params.text_document_position.text_document.uri;
         if let Some((draft, root)) = self.snapshot(uri, true).await? {
+            if let Some(result) = ide::location::rename_version(
+                &root,
+                &draft,
+                uri,
+                &params.text_document_position.position,
+                &params.new_name,
+            ) {
+                return result
+                    .map(Some)
+                    .map_err(tower_lsp::jsonrpc::Error::invalid_params);
+            }
             Ok(ide::location::rename(
                 &root,
                 &draft,

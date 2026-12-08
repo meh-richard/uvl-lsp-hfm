@@ -4,7 +4,7 @@ use hashbrown::HashMap;
 use log::info;
 use ropey::Rope;
 use tower_lsp::lsp_types::*;
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextObjectKind {
@@ -138,6 +138,17 @@ pub fn find_text_object_impl(
                 _ => None,
             }
         }
+        Section::Versions => {
+            let (path, p_node) = longest_path(node, source)?;
+            if versions_entry(p_node)? != p_node {
+                return None;
+            }
+            Some(TextObject {
+                kind: TextObjectKind::FeatureReference,
+                selected_segment: path.segment(offset),
+                path,
+            })
+        }
         _ => None,
     }
 }
@@ -170,6 +181,104 @@ pub fn find_text_object(
     }
 }
 
+/// The feature that heads the block around node, if that block is part of the versions section
+fn versions_entry(node: Node) -> Option<Node> {
+    let entry = containing_blk(node)?;
+    if header_kind(containing_blk(entry)?) != "versions" {
+        return None;
+    }
+    entry.child_by_field_name("header")
+}
+
+fn string_at<'a>(source: &Rope, tree: &'a Tree, pos: &Position) -> Option<Node<'a>> {
+    let start = source.try_char_to_byte(char_offset(pos, source)).ok()?;
+    let node = tree
+        .root_node()
+        .named_descendant_for_byte_range(start, start + 1)?;
+    if node.kind() == "string_content" {
+        node.parent()
+    } else {
+        Some(node)
+    }
+}
+
+fn version_at(
+    draft: &Draft,
+    pos: &Position,
+    file: FileID,
+    root: &Snapshot,
+) -> Option<(FileID, usize)> {
+    let Draft::UVL { source, tree, .. } = draft else {
+        return None;
+    };
+    let node = string_at(source, tree, pos)?;
+    let name = parse_version(node, source)?.name;
+    // other strings are neither part of a version line nor of a restriction
+    let context = node.parent()?;
+    let (target, feature) = match context.kind() {
+        "version_line" => {
+            // the line is a block below the block of its feature
+            let header = versions_entry(containing_blk(context)?)?;
+            let path = parse_path(header, source)?;
+            if path.len() != 1 {
+                return None;
+            }
+            (file, path.names[0])
+        }
+        "versioned_ref" => {
+            let path = parse_path(context.child_by_field_name("path")?, source)?;
+            let feature = root
+                .resolve(file, &path.names)
+                .find(|s| matches!(s.sym, Symbol::Feature(..)))?;
+            (feature.file, root.file(feature.file).name(feature.sym)?)
+        }
+        _ => return None,
+    };
+    let doc = root.file(target);
+    let index = doc
+        .versions_of(feature)
+        .into_iter()
+        .find(|&i| doc.versions()[i].name.name == name)?;
+    Some((target, index))
+}
+
+fn version_usages(root: &Snapshot, file: FileID, index: usize) -> Vec<(FileID, Span)> {
+    let doc = root.file(file);
+    let version = &doc.versions()[index];
+    let mut usages: Vec<(FileID, Span)> = doc
+        .versions()
+        .iter()
+        .flat_map(|v| v.from.iter())
+        .filter(|(pred, _)| *pred == index)
+        .map(|(_, span)| (file, span.clone()))
+        .collect();
+    let Some(feature) = root
+        .resolve(file, doc.path(version.feature))
+        .find(|s| matches!(s.sym, Symbol::Feature(..)))
+    else {
+        return usages;
+    };
+    for src_id in root.fs().recursive_imported(file) {
+        let src = root.file(src_id);
+        for constraint in src.constraints() {
+            for (reference, restriction) in constraint.version_restrictions() {
+                if !root
+                    .resolve(src_id, src.path(reference))
+                    .any(|s| s == feature)
+                {
+                    continue;
+                }
+                for used in restriction.versions() {
+                    if used.name == version.name.name {
+                        usages.push((src_id, used.span.clone()));
+                    }
+                }
+            }
+        }
+    }
+    usages
+}
+
 fn find_definitions(
     root: &Snapshot,
     draft: &Draft,
@@ -177,6 +286,12 @@ fn find_definitions(
     uri: &Url,
 ) -> Option<Vec<RootSymbol>> {
     let file_id = root.file_id(uri)?;
+    if let Some((file, index)) = version_at(draft, pos, file_id, root) {
+        return Some(vec![RootSymbol {
+            file,
+            sym: Symbol::Version(index),
+        }]);
+    }
     let obj = find_text_object(draft, pos, file_id, root)?;
     info!("{:?}", obj);
 
@@ -400,6 +515,23 @@ fn find_references_symboles(
     uri: &Url,
 ) -> Option<Vec<(RootSymbol, Option<Range>)>> {
     let file_id = root.file_id(uri)?;
+    if let Some((target, index)) = version_at(draft, pos, file_id, root) {
+        return Some(
+            version_usages(root, target, index)
+                .into_iter()
+                .map(|(src, span)| {
+                    let range = lsp_range(span, &root.file(src).source);
+                    (
+                        RootSymbol {
+                            file: src,
+                            sym: Symbol::Version(index),
+                        },
+                        range,
+                    )
+                })
+                .collect(),
+        );
+    }
     let file = root.file(file_id);
     let obj = find_text_object(draft, pos, file_id, root)?;
     match obj.kind {
@@ -446,12 +578,60 @@ pub fn find_references(
                     }),
                     _ => Some(Location {
                         uri: file.uri.clone(),
-                        range: range.unwrap_or(file.lsp_range(sym.sym).unwrap_or_default()),
+                        range: range.unwrap_or_else(|| file.lsp_range(sym.sym).unwrap_or_default()),
                     }),
                 }
             })
             .collect(),
     )
+}
+
+pub fn prepare_rename_version(
+    root: &Snapshot,
+    draft: &Draft,
+    uri: &Url,
+    pos: &Position,
+) -> Option<PrepareRenameResponse> {
+    let file_id = root.file_id(uri)?;
+    let (target, index) = version_at(draft, pos, file_id, root)?;
+    let Draft::UVL { source, tree, .. } = draft else {
+        return None;
+    };
+    Some(PrepareRenameResponse::RangeWithPlaceholder {
+        range: lsp_range(string_at(source, tree, pos)?.byte_range(), source)?,
+        placeholder: root.file(target).versions()[index].name.name.to_string(),
+    })
+}
+
+pub fn rename_version(
+    root: &Snapshot,
+    draft: &Draft,
+    uri: &Url,
+    pos: &Position,
+    new_name: &str,
+) -> Option<std::result::Result<WorkspaceEdit, String>> {
+    let file_id = root.file_id(uri)?;
+    let (target, index) = version_at(draft, pos, file_id, root)?;
+    let doc = root.file(target);
+    // the name may be typed with or without quotes
+    let name = new_name.strip_prefix('\'').unwrap_or(new_name);
+    let name = name.strip_suffix('\'').unwrap_or(name);
+    if name.is_empty() || name.contains(&['\'', '\\', '\n'][..]) {
+        return Some(Err(format!(
+            "{} is not a valid version, it must not be empty or contain ' or \\",
+            new_name
+        )));
+    }
+    let feature = doc.path(doc.versions()[index].feature);
+    let taken =
+        doc.versions().iter().enumerate().any(|(i, v)| {
+            i != index && v.name.name.as_str() == name && doc.path(v.feature) == feature
+        });
+    if taken {
+        return Some(Err(format!("version {} already exists", name)));
+    }
+    let quoted = format!("'{}'", name);
+    Some(Ok(rename(root, draft, uri, pos, quoted).unwrap_or_default()))
 }
 
 pub fn rename(
