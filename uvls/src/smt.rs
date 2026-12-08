@@ -787,8 +787,12 @@ pub async fn web_view_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::smt_lib::tests::{module, name};
+    use super::smt_lib::tests::{module, name, TURTLEBOT};
     use super::*;
+
+    const WEBSHOT: &str = "features\n\tWebshot\n\t\toptional\n\t\t\tPdf\n\
+        versions\n\tWebshot\n\t\t'1.0', '2.0'\n\tPdf\n\t\t'1.0', '2.0'\n\
+        constraints\n\tWebshot ['2.0'] => Pdf ['2.0']\n";
 
     async fn dead(files: &[(&str, &str)]) -> Vec<String> {
         let module = module(files);
@@ -825,6 +829,136 @@ mod tests {
             versions\n\tPdf\n\t\t'1.0', '2.0'\n\
             constraints\n\t!Pdf\n";
         assert!(dead(&[("model", dead_feature)]).await.is_empty());
+    }
+
+    fn value(name: &str, value: ConfigValue) -> ConfigEntry {
+        let path = Path {
+            names: vec![name.into()],
+            spans: Vec::new(),
+        };
+        ConfigEntry::Value(path, value)
+    }
+
+    #[test]
+    fn configurations_name_the_version_or_false() {
+        let module = module(&[("model", WEBSHOT)]);
+        let check = |config: ConfigValue| {
+            let mut errors = Vec::new();
+            let (values, _) =
+                module.resolve_config(&vec![value("Webshot", config)], |_, e| errors.push(e));
+            (values.len(), errors.join(""))
+        };
+        assert_eq!(check(ConfigValue::Bool(false)), (1, "".into()));
+        assert_eq!(check(ConfigValue::String("2.0".into())), (1, "".into()));
+        assert_eq!(
+            check(ConfigValue::Bool(true)),
+            (
+                0,
+                "version missing, expected false or one of 1.0, 2.0".into()
+            )
+        );
+        assert_eq!(
+            check(ConfigValue::String("3.0".into())),
+            (0, "unknown version 3.0, expected one of 1.0, 2.0".into())
+        );
+        assert_eq!(
+            check(ConfigValue::Number(1.0)),
+            (0, "expected false or one of 1.0, 2.0".into())
+        );
+    }
+
+    async fn solve(module: &Module, config: &[ConfigEntry]) -> SMTModel {
+        let (values, _) = module.resolve_config(&config.to_vec(), |_, e| panic!("{e}"));
+        let smt = uvl2smt(module, &values);
+        let source = smt.to_source(module);
+        let cancel = CancellationToken::new();
+        create_model(module, cancel, smt, source, false, true, false)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn solutions_are_saved_with_their_versions() {
+        if !can_run_z3() {
+            return;
+        }
+        let module = Arc::new(module(&[("model", WEBSHOT)]));
+        let two = ConfigValue::String("2.0".into());
+        let SMTModel::SAT { values, .. } = solve(&module, &[value("Webshot", two)]).await else {
+            panic!("model has no solution");
+        };
+        let saved = ConfigModule {
+            module: module.clone(),
+            values,
+            source_map: Default::default(),
+        }
+        .serialize();
+        let json = serde_json::to_string(&ConfigEntry::Import(Default::default(), saved.clone()));
+        assert_eq!(json.unwrap(), r#"{"Webshot":"2.0","Pdf":"2.0"}"#);
+        assert!(matches!(solve(&module, &saved).await, SMTModel::SAT { .. }));
+        let conflict = [
+            value("Webshot", ConfigValue::String("2.0".into())),
+            value("Pdf", ConfigValue::Bool(false)),
+        ];
+        assert!(matches!(
+            solve(&module, &conflict).await,
+            SMTModel::UNSAT { .. }
+        ));
+    }
+
+    async fn automatic(config: &[ConfigEntry]) -> HashMap<String, String> {
+        let module = module(&[("model", TURTLEBOT)]);
+        let (values, _) = module.resolve_config(&config.to_vec(), |_, e| panic!("{e}"));
+        let smt = uvl2smt(&module, &values);
+        let source = smt.to_source(&module);
+        let cancel = CancellationToken::new();
+        let model = create_model(&module, cancel, smt, source, false, true, true)
+            .await
+            .unwrap();
+        let SMTModel::SAT { values, .. } = model else {
+            panic!("model has no solution");
+        };
+        values
+            .iter()
+            .filter(|(sym, _)| matches!(sym.sym, Symbol::Feature(..)))
+            .map(|(&sym, value)| (name(&module, sym), value.to_string()))
+            .collect()
+    }
+
+    fn expected(values: &[(&str, &str)]) -> HashMap<String, String> {
+        values
+            .iter()
+            .map(|&(feature, value)| (feature.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_needed_features_are_selected_in_their_newest_version() {
+        if !can_run_z3() {
+            return;
+        }
+        let nothing_chosen = expected(&[
+            ("TurtleBot", "2.1"),
+            ("Engine", "Kobuki 1.0"),
+            ("Movement", "2.0"),
+            ("Keyboard", "1.0"),
+            ("Gamepad", "false"),
+            ("Autonomous", "false"),
+            ("Webservice", "1.1"),
+            ("Detection", "false"),
+            ("Bump", "false"),
+            ("Infrared", "false"),
+            ("Ultrasound", "false"),
+        ]);
+        assert_eq!(automatic(&[]).await, nothing_chosen);
+        let child = value("Bump", ConfigValue::String("1.0".into()));
+        let values = automatic(&[child]).await;
+        assert_eq!(values["Detection"], "1.1");
+        assert_eq!(values["Autonomous"], "false");
+        let older = value("TurtleBot", ConfigValue::String("1.0".into()));
+        let values = automatic(&[older]).await;
+        assert_eq!(values["TurtleBot"], "1.0");
+        assert_eq!(values["Engine"], "Kobuki 1.0");
     }
 
     #[tokio::test]
